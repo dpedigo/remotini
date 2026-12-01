@@ -1,0 +1,712 @@
+//! Automatic reconnect: which failures are worth retrying, the backoff, and what a new connection
+//! inherits from the one that dropped.
+//!
+//! The decisions here are pure so they can be unit tested; `run_session` in `mod.rs` does the looping.
+
+use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
+use std::io;
+use std::time::Duration;
+
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::Instant;
+
+use super::devices::CaptureWish;
+use super::layout;
+use super::resize::Request;
+use super::{
+    ConnectParams, DeviceChoice, DeviceKind, MonitorSpec, ReconnectStatus, SessionCommand,
+};
+use crate::capture::PerKind;
+
+/// Delays before attempts 1, 2, 3, ...; the last one repeats.
+const BACKOFF: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+
+/// How long to wait before reconnect attempt number `attempt` (counting from 1).
+pub(super) fn backoff(attempt: u32) -> Duration {
+    let index = usize::try_from(attempt.saturating_sub(1)).unwrap_or(usize::MAX);
+    BACKOFF[index.min(BACKOFF.len() - 1)]
+}
+
+/// Whether an I/O failure means the network (not the server's decision) ended the connection.
+fn is_transient(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::{
+        AddrNotAvailable, BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset,
+        HostUnreachable, NetworkDown, NetworkUnreachable, NotConnected, TimedOut, UnexpectedEof,
+    };
+    matches!(
+        kind,
+        UnexpectedEof
+            | ConnectionReset
+            | ConnectionAborted
+            | BrokenPipe
+            | TimedOut
+            | ConnectionRefused
+            | NotConnected
+            | HostUnreachable
+            | NetworkUnreachable
+            | NetworkDown
+            | AddrNotAvailable
+    )
+}
+
+/// Whether `error` is a transport failure that a new connection may get past.
+///
+/// This is typed, not textual: the error chain must contain an [`io::Error`] of a transient kind. The
+/// engine keeps that `io::Error` in the chain (or builds one with the right kind, for resolve and
+/// connect failures and handshake timeouts) wherever a network problem is reported. Authentication
+/// failures, rejected certificates, negotiation refusals, protocol errors and graceful server
+/// disconnects (which are not errors at all) never contain one. A connection that dies during sign-in
+/// is deliberately reported without one: it usually means the credentials were rejected.
+pub(super) fn is_network_drop(error: &anyhow::Error) -> bool {
+    transient_kind_in(error.as_ref()).is_some()
+}
+
+/// The kind of the first transient [`io::Error`] in a `source()` chain, if any.
+pub(super) fn transient_kind_in(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<io::ErrorKind> {
+    anyhow::Chain::new(error).find_map(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .map(io::Error::kind)
+            .filter(|&kind| is_transient(kind))
+    })
+}
+
+/// How long a re-established session must stay up to end the outage.
+const HEALTHY_UPTIME: Duration = Duration::from_secs(10);
+
+/// How long after the network changes to try again: addresses, routes and DNS arrive in a burst.
+const NETWORK_SETTLE: Duration = Duration::from_secs(1);
+
+/// Whether a session that lasted `uptime` ended the outage before it. A server that accepts the
+/// connection and drops it again at once must not, or the backoff would never grow and the time
+/// limit would never run out.
+pub(super) fn is_healthy(uptime: Duration) -> bool {
+    uptime >= HEALTHY_UPTIME
+}
+
+/// One stretch without a working connection: from the drop until a reconnected session proves
+/// healthy. It counts the attempts for the backoff and ends at a deadline, pushed back by any time
+/// spent without a network.
+#[derive(Debug)]
+pub(super) struct Outage {
+    deadline: Instant,
+    attempts: u32,
+}
+
+impl Outage {
+    pub(super) fn new(now: Instant, limit: Duration) -> Self {
+        Self {
+            deadline: now + limit,
+            attempts: 0,
+        }
+    }
+
+    /// Counts the next attempt and returns how long to wait before it, or `None` once the time
+    /// limit has run out.
+    pub(super) fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        if now >= self.deadline {
+            return None;
+        }
+        self.attempts += 1;
+        Some(backoff(self.attempts))
+    }
+
+    /// Time spent without a network doesn't count against the limit.
+    pub(super) fn extend(&mut self, offline: Duration) {
+        self.deadline += offline;
+    }
+}
+
+/// The latest window layout the UI asked for, as it was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Wanted {
+    Single {
+        width: u32,
+        height: u32,
+        scale_factor: u32,
+    },
+    Monitors(Vec<MonitorSpec>),
+}
+
+impl Wanted {
+    /// The normalized request to hand the resizer.
+    pub fn to_request(&self) -> Option<Request> {
+        match self {
+            Self::Single {
+                width,
+                height,
+                scale_factor,
+            } => Some(Request::single(*width, *height, *scale_factor)),
+            Self::Monitors(specs) => Request::monitors(specs),
+        }
+    }
+
+    /// `base` with the connect-time layout replaced by this one.
+    pub fn apply_to(&self, base: &ConnectParams) -> ConnectParams {
+        let mut params = base.clone();
+        match self {
+            Self::Single {
+                width,
+                height,
+                scale_factor,
+            } => {
+                if let Request::Single(size) = Request::single(*width, *height, *scale_factor) {
+                    params.desktop_size = (
+                        layout::saturating_u16(size.width),
+                        layout::saturating_u16(size.height),
+                    );
+                    params.scale_factor = size.scale;
+                    params.monitors = None;
+                }
+            }
+            Self::Monitors(specs) => params.monitors = Some(specs.clone()),
+        }
+        params
+    }
+}
+
+/// What the UI last asked for that outlives a connection: applied when a connection becomes active
+/// and again after a reactivation.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(super) struct Desired {
+    /// The latest layout (resize or monitor list).
+    pub layout: Option<Wanted>,
+    /// No window shows the desktop (`SessionCommand::SetVisible(false)`).
+    pub hidden: bool,
+    /// The computer has no network (`SessionCommand::NetworkChanged`).
+    pub offline: bool,
+    /// The microphone and the camera, off until the UI turns them on (`SessionCommand::SetCapture`),
+    /// by [`Desired::capture`].
+    capture: PerKind<CaptureWish>,
+}
+
+/// What [`Desired::absorb`] made of a command.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Absorbed {
+    /// A layout command: the normalized request to hand the resizer.
+    Layout(Request),
+    /// A command `Desired` tracks, noted with nothing to send (visibility, network, or a monitor list
+    /// that cannot be used, which keeps the previous layout).
+    Noted,
+    /// A command `Desired` doesn't track.
+    Unrelated,
+}
+
+impl Desired {
+    /// The state before the UI has said anything: layout unknown, microphone and camera off, on the
+    /// device the connection parameters chose (so the camera advertised at connect is the one
+    /// the user will turn on).
+    pub(super) fn offering(
+        microphone: Option<&DeviceChoice>,
+        camera: Option<&DeviceChoice>,
+    ) -> Self {
+        let wish = |choice: Option<&DeviceChoice>| CaptureWish {
+            on: false,
+            device: choice.cloned().unwrap_or_default(),
+        };
+        Self {
+            capture: PerKind::new(|kind| match kind {
+                DeviceKind::Microphone => wish(microphone),
+                DeviceKind::Camera => wish(camera),
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// What the UI last asked of the microphone or camera.
+    pub(super) fn capture(&self, kind: DeviceKind) -> &CaptureWish {
+        &self.capture[kind]
+    }
+
+    /// Notes a layout, visibility, network, microphone or camera command.
+    pub(super) fn absorb(&mut self, command: &SessionCommand) -> Absorbed {
+        let wanted = match command {
+            SessionCommand::Resize {
+                width,
+                height,
+                scale_factor,
+            } => Wanted::Single {
+                width: *width,
+                height: *height,
+                scale_factor: *scale_factor,
+            },
+            SessionCommand::SetMonitors(specs) => Wanted::Monitors(specs.clone()),
+            SessionCommand::SetVisible(visible) => {
+                self.hidden = !visible;
+                return Absorbed::Noted;
+            }
+            SessionCommand::NetworkChanged { available } => {
+                self.offline = !available;
+                return Absorbed::Noted;
+            }
+            SessionCommand::SetCapture { kind, on, device } => {
+                self.capture[*kind] = CaptureWish {
+                    on: *on,
+                    device: device.clone(),
+                };
+                return Absorbed::Noted;
+            }
+            _ => return Absorbed::Unrelated,
+        };
+        let Some(request) = wanted.to_request() else {
+            return Absorbed::Noted;
+        };
+        self.layout = Some(wanted);
+        Absorbed::Layout(request)
+    }
+}
+
+/// What a new connection inherits from the previous ones.
+#[derive(Debug, Default)]
+pub(super) struct Carryover {
+    /// The latest layout and visibility the UI asked for.
+    pub desired: Desired,
+    /// SHA-256 of a certificate the user accepted for this session only.
+    pub accepted_certificate: Option<String>,
+    /// The server's latest auto-reconnect cookie (MS-RDPBCGR 1.3.1.5), sent in the Client Info of a
+    /// reconnect so the server reattaches the session without a new logon. The server replaces it
+    /// on every connection and hourly, and a stale cookie only means a normal logon. Its `Debug`
+    /// hides the secret.
+    pub auto_reconnect_cookie: Option<ServerAutoReconnect>,
+}
+
+/// How waiting for the next attempt ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Waited {
+    /// Try now. `offline` is how long the computer had no network meanwhile.
+    Retry { offline: Duration },
+    /// The user disconnected, or the UI went away.
+    Cancelled,
+}
+
+/// Waits before the next attempt, remembering layout, visibility and network commands and dropping
+/// input. `delay` is the backoff; `None` means the session stopped trying and waits for
+/// `RetryNow`. `announce` hears every change of status.
+///
+/// While the computer has no network the backoff pauses. A network change (coming back, a new
+/// address, a VPN) shortens the wait to [`NETWORK_SETTLE`], and `RetryNow` ends it.
+pub(super) async fn wait_to_retry(
+    delay: Option<Duration>,
+    commands: &mut UnboundedReceiver<SessionCommand>,
+    desired: &mut Desired,
+    mut announce: impl FnMut(ReconnectStatus),
+) -> Waited {
+    let mut deadline = delay.map(|delay| Instant::now() + delay);
+    let mut offline = Duration::ZERO;
+    let mut offline_since = None;
+    // Set by a network change: try again this soon after it.
+    let mut settle_at = None;
+    let mut announced = None;
+    loop {
+        let now = Instant::now();
+        let waiting_offline = deadline.is_some() && desired.offline;
+        match (waiting_offline, offline_since) {
+            (true, None) => offline_since = Some(now),
+            (false, Some(since)) => {
+                // The backoff was paused meanwhile.
+                let paused = now.duration_since(since);
+                offline += paused;
+                deadline = deadline.map(|at| at + paused);
+                offline_since = None;
+            }
+            _ => {}
+        }
+        if let Some(settled) = settle_at.take() {
+            deadline = deadline.map(|at: Instant| at.min(settled));
+        }
+        let status = match deadline {
+            None => ReconnectStatus::Stopped,
+            Some(_) if waiting_offline => ReconnectStatus::Offline,
+            Some(at) => ReconnectStatus::Waiting(at.saturating_duration_since(now)),
+        };
+        // Announced again only when the status or the deadline changed, not as time passes.
+        let key = (std::mem::discriminant(&status), deadline);
+        if announced != Some(key) {
+            announced = Some(key);
+            announce(status);
+        }
+        let timer = deadline.filter(|_| !waiting_offline);
+        tokio::select! {
+            () = sleep_until(timer) => break,
+            command = commands.recv() => match command {
+                None | Some(SessionCommand::Disconnect) => return Waited::Cancelled,
+                Some(SessionCommand::RetryNow) => break,
+                Some(command) => {
+                    let network = matches!(command, SessionCommand::NetworkChanged { .. });
+                    desired.absorb(&command);
+                    if network && !desired.offline {
+                        settle_at = Some(Instant::now() + NETWORK_SETTLE);
+                    }
+                }
+            },
+        }
+    }
+    if let Some(since) = offline_since {
+        offline += Instant::now().duration_since(since);
+    }
+    Waited::Retry { offline }
+}
+
+/// Sleeps until `at`, or forever without one.
+pub(super) async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context as _;
+
+    fn io_error(kind: io::ErrorKind) -> anyhow::Error {
+        anyhow::Error::new(io::Error::new(kind, "boom"))
+    }
+
+    fn params() -> ConnectParams {
+        ConnectParams::for_tests()
+    }
+
+    fn spec(x: i32, width: u32) -> MonitorSpec {
+        MonitorSpec {
+            x,
+            y: 0,
+            width,
+            height: 1080,
+            scale: 100,
+        }
+    }
+
+    #[test]
+    fn backoff_grows_then_caps() {
+        let secs: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 15, 15, 15, 15]);
+        assert_eq!(backoff(0).as_secs(), 1);
+        assert_eq!(backoff(u32::MAX).as_secs(), 15);
+    }
+
+    #[test]
+    fn transport_failures_are_network_drops() {
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+        ] {
+            assert!(is_network_drop(&io_error(kind)), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn context_does_not_hide_the_cause() {
+        let error = Err::<(), _>(io::Error::from(io::ErrorKind::BrokenPipe))
+            .context("Sending data failed")
+            .context("outer")
+            .unwrap_err();
+        assert!(is_network_drop(&error));
+    }
+
+    #[test]
+    fn other_failures_are_final() {
+        assert!(!is_network_drop(&anyhow::anyhow!(
+            "Authentication failed: check the username"
+        )));
+        assert!(!is_network_drop(&io_error(io::ErrorKind::InvalidData)));
+        assert!(!is_network_drop(&io_error(io::ErrorKind::PermissionDenied)));
+        assert!(!is_network_drop(&io_error(io::ErrorKind::Other)));
+        let wrapped = io_error(io::ErrorKind::InvalidData).context("TLS handshake failed");
+        assert!(!is_network_drop(&wrapped));
+    }
+
+    #[test]
+    fn finds_transient_kind_in_a_source_chain() {
+        #[derive(Debug)]
+        struct Outer(io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("outer")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let reset = Outer(io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(
+            transient_kind_in(&reset),
+            Some(io::ErrorKind::ConnectionReset)
+        );
+        let invalid = Outer(io::Error::from(io::ErrorKind::InvalidData));
+        assert_eq!(transient_kind_in(&invalid), None);
+    }
+
+    #[test]
+    fn only_a_session_that_stays_up_ends_the_outage() {
+        assert!(!is_healthy(Duration::from_millis(200)));
+        assert!(!is_healthy(Duration::from_secs(9)));
+        assert!(is_healthy(HEALTHY_UPTIME));
+    }
+
+    #[test]
+    fn an_outage_backs_off_until_its_time_runs_out() {
+        let start = Instant::now();
+        let mut outage = Outage::new(start, Duration::from_secs(60));
+        let delays: Vec<u64> = (0..6)
+            .map(|_| outage.next_delay(start).unwrap().as_secs())
+            .collect();
+        assert_eq!(delays, [1, 2, 4, 8, 15, 15]);
+        assert!(outage.next_delay(start + Duration::from_secs(59)).is_some());
+        assert_eq!(outage.next_delay(start + Duration::from_secs(60)), None);
+        outage.extend(Duration::from_secs(30));
+        assert!(outage.next_delay(start + Duration::from_secs(80)).is_some());
+        assert_eq!(outage.next_delay(start + Duration::from_secs(90)), None);
+    }
+
+    #[test]
+    fn layout_and_visibility_commands_are_remembered_newest_wins() {
+        let mut desired = Desired::default();
+        assert_eq!(
+            desired.absorb(&SessionCommand::SendKeys(
+                crate::session::KeyCombo::CtrlAltDel
+            )),
+            Absorbed::Unrelated
+        );
+        assert_eq!(desired, Desired::default());
+        let resize = desired.absorb(&SessionCommand::Resize {
+            width: 1001,
+            height: 600,
+            scale_factor: 100,
+        });
+        assert!(matches!(resize, Absorbed::Layout(Request::Single(size)) if size.width % 2 == 0));
+        let monitors = desired.absorb(&SessionCommand::SetMonitors(vec![spec(0, 800)]));
+        assert!(matches!(monitors, Absorbed::Layout(Request::Monitors(_))));
+        assert_eq!(desired.layout, Some(Wanted::Monitors(vec![spec(0, 800)])));
+        // An empty monitor list is ignored and keeps the previous layout.
+        assert_eq!(
+            desired.absorb(&SessionCommand::SetMonitors(Vec::new())),
+            Absorbed::Noted
+        );
+        assert_eq!(desired.layout, Some(Wanted::Monitors(vec![spec(0, 800)])));
+
+        assert_eq!(
+            desired.absorb(&SessionCommand::SetVisible(false)),
+            Absorbed::Noted
+        );
+        assert!(desired.hidden);
+        desired.absorb(&SessionCommand::SetVisible(true));
+        assert!(!desired.hidden);
+    }
+
+    #[test]
+    fn the_first_connection_offers_the_device_the_parameters_chose() {
+        let (mic, cam) = (DeviceKind::Microphone, DeviceKind::Camera);
+        let chosen = DeviceChoice::Device("cam.a".into());
+        let desired = Desired::offering(None, Some(&chosen));
+        assert_eq!(desired.capture(mic), &CaptureWish::default());
+        assert_eq!(
+            desired.capture(cam),
+            &CaptureWish {
+                on: false,
+                device: chosen,
+            }
+        );
+    }
+
+    #[test]
+    fn microphone_and_camera_start_off_and_the_latest_command_wins() {
+        let mut desired = Desired::default();
+        let (mic, cam) = (DeviceKind::Microphone, DeviceKind::Camera);
+        assert!(!desired.capture(mic).on && !desired.capture(cam).on);
+        let choice = DeviceChoice::Device("mic.a".into());
+        assert_eq!(
+            desired.absorb(&SessionCommand::SetCapture {
+                kind: mic,
+                on: true,
+                device: choice.clone(),
+            }),
+            Absorbed::Noted
+        );
+        assert_eq!(
+            desired.absorb(&SessionCommand::SetCapture {
+                kind: cam,
+                on: true,
+                device: DeviceChoice::Default,
+            }),
+            Absorbed::Noted
+        );
+        assert!(desired.capture(mic).on && desired.capture(cam).on);
+        assert_eq!(desired.capture(mic).device, choice);
+        desired.absorb(&SessionCommand::SetCapture {
+            kind: mic,
+            on: false,
+            device: DeviceChoice::Default,
+        });
+        assert!(!desired.capture(mic).on);
+        assert_eq!(desired.capture(mic).device, DeviceChoice::Default);
+        assert!(desired.capture(cam).on, "the camera is independent");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_commands_are_remembered_while_waiting_to_reconnect() {
+        use crate::session::DeviceChoice;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut desired = Desired::default();
+        tx.send(SessionCommand::SetCapture {
+            kind: DeviceKind::Camera,
+            on: true,
+            device: DeviceChoice::Device("cam.a".into()),
+        })
+        .unwrap();
+        tx.send(SessionCommand::RetryNow).unwrap();
+        wait_to_retry(None, &mut rx, &mut desired, |_| {}).await;
+        let wish = desired.capture(DeviceKind::Camera);
+        assert!(wish.on);
+        assert_eq!(wish.device, DeviceChoice::Device("cam.a".into()));
+    }
+
+    #[test]
+    fn reconnect_params_follow_the_latest_layout() {
+        let mut base = params();
+        base.monitors = Some(vec![spec(0, 1920), spec(1920, 1920)]);
+
+        let single = Wanted::Single {
+            width: 1001,
+            height: 601,
+            scale_factor: 150,
+        };
+        let adjusted = single.apply_to(&base);
+        assert_eq!(adjusted.monitors, None);
+        assert_eq!(adjusted.scale_factor, 150);
+        assert_eq!(adjusted.desktop_size.0 % 2, 0, "width is made even");
+
+        let monitors = Wanted::Monitors(vec![spec(0, 800)]);
+        let adjusted = monitors.apply_to(&params());
+        assert_eq!(adjusted.monitors, Some(vec![spec(0, 800)]));
+        assert_eq!(adjusted.host, "h");
+    }
+
+    type Statuses = std::rc::Rc<std::cell::RefCell<Vec<ReconnectStatus>>>;
+
+    fn recorder() -> (Statuses, impl FnMut(ReconnectStatus)) {
+        let statuses = Statuses::default();
+        let sink = std::rc::Rc::clone(&statuses);
+        (statuses, move |status| sink.borrow_mut().push(status))
+    }
+
+    fn retried(offline: u64) -> Waited {
+        Waited::Retry {
+            offline: Duration::from_secs(offline),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_stops_on_disconnect_and_keeps_the_layout() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut latest = Desired::default();
+        tx.send(SessionCommand::Resize {
+            width: 1000,
+            height: 600,
+            scale_factor: 100,
+        })
+        .unwrap();
+        let (statuses, announce) = recorder();
+        let delay = Some(Duration::from_secs(4));
+        assert_eq!(
+            wait_to_retry(delay, &mut rx, &mut latest, announce).await,
+            retried(0)
+        );
+        assert!(latest.layout.is_some());
+        assert_eq!(
+            *statuses.borrow(),
+            [ReconnectStatus::Waiting(Duration::from_secs(4))]
+        );
+        tx.send(SessionCommand::Disconnect).unwrap();
+        assert_eq!(
+            wait_to_retry(delay, &mut rx, &mut latest, |_| {}).await,
+            Waited::Cancelled
+        );
+        drop(tx);
+        assert_eq!(
+            wait_to_retry(None, &mut rx, &mut latest, |_| {}).await,
+            Waited::Cancelled
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_now_ends_any_wait() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut desired = Desired::default();
+        let start = Instant::now();
+        tx.send(SessionCommand::RetryNow).unwrap();
+        let (statuses, announce) = recorder();
+        assert_eq!(
+            wait_to_retry(None, &mut rx, &mut desired, announce).await,
+            retried(0)
+        );
+        assert_eq!(*statuses.borrow(), [ReconnectStatus::Stopped]);
+        tx.send(SessionCommand::RetryNow).unwrap();
+        let delay = Some(Duration::from_secs(15));
+        assert_eq!(
+            wait_to_retry(delay, &mut rx, &mut desired, |_| {}).await,
+            retried(0)
+        );
+        assert_eq!(Instant::now(), start, "no time passed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_network_change_shortens_the_backoff() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut desired = Desired::default();
+        let start = Instant::now();
+        tx.send(SessionCommand::NetworkChanged { available: true })
+            .unwrap();
+        let delay = Some(Duration::from_secs(15));
+        assert_eq!(
+            wait_to_retry(delay, &mut rx, &mut desired, |_| {}).await,
+            retried(0)
+        );
+        assert_eq!(Instant::now() - start, NETWORK_SETTLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_backoff_pauses_while_offline() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut desired = Desired {
+            offline: true,
+            ..Desired::default()
+        };
+        let (statuses, announce) = recorder();
+        let network = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(100)).await;
+            tx.send(SessionCommand::NetworkChanged { available: true })
+                .unwrap();
+            tx
+        });
+        let delay = Some(Duration::from_secs(8));
+        let waited = wait_to_retry(delay, &mut rx, &mut desired, announce).await;
+        assert_eq!(waited, retried(100));
+        assert!(!desired.offline);
+        assert_eq!(
+            *statuses.borrow(),
+            [
+                ReconnectStatus::Offline,
+                ReconnectStatus::Waiting(NETWORK_SETTLE)
+            ]
+        );
+        drop(network.await.unwrap());
+    }
+}

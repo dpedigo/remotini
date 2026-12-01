@@ -1,0 +1,11 @@
+# Rust build output
+/target/
+
+# VS Code workspace settings
+.vscode/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# perf profiles
+perf.data*

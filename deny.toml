@@ -1,0 +1,36 @@
+# cargo-deny: `cargo deny check`
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+ignore = [
+    # rsa 0.10.0-rc.18, pinned exactly by picky (IronRDP's CredSSP). The Marvin attack recovers
+    # plaintext from timing of private-key decryption; Remotini only uses servers' public keys.
+    { id = "RUSTSEC-2023-0071", reason = "no private-key RSA operations in a client" },
+]
+
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "IJG",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/Devolutions/IronRDP"]

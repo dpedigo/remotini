@@ -1,0 +1,78 @@
+# Working on the code
+
+User-facing docs are in [README.md](README.md). Module docs (`//!`) explain how each part works; read them before changing a module.
+
+## Checks
+
+```sh
+cargo clippy --all-targets   # must be warning-free
+cargo test
+```
+
+Unit tests sit in each module. Tests that need a real PipeWire daemon and webcam are `#[ignore]`d (`capture/live_tests.rs`). Lints in `Cargo.toml` require a `// SAFETY:` comment on every `unsafe` block.
+
+## Architecture
+
+```
+cli.rs ─► ui/connect (form, sign-in) ─► profiles::Profile::connect_params ─► ConnectParams
+                                                                              │
+ui/remote/controller.rs ◄── SessionEvent (async_channel) ── session thread ◄──┘ session::start
+        │                                                      │
+        └── SessionCommand (SessionHandle::send) ─────────────►│
+        └── takes frames from SharedFrame ◄─── writes pixels ──┘
+```
+
+- **Engine and UI are split.** `session/`, `profiles/`, `capture/`, `cli.rs`, `storage.rs` and `sync.rs` don't use GTK. The contract between engine and UI is `session/mod.rs`: `ConnectParams` in, `SessionCommand` in, `SessionEvent` out.
+- **Each session runs on its own thread** with a single-threaded tokio runtime. `session/mod.rs` loops connect → active → reconnect; `session/active.rs` is the `select!` loop of a live connection. The UI runs on the GTK main loop and receives events with `glib::spawn_future_local`.
+- **Pixels go through `SharedFrame`** (`session/framebuffer.rs`), never through messages. The session writes damage into it and sends `FrameReady`; the controller takes the frame on the next frame-clock tick of a session window, so one texture is built per displayed frame.
+- **Other threads reach the session loop through queues:** PipeWire callbacks (microphone, camera) through `session/uplink.rs`, the clipboard through its own unbounded queue (`session/clipboard.rs`; the command channel drops commands while connecting). The session loop never blocks on a device; opening and closing streams runs on worker threads (`session/devices.rs`).
+- **One PipeWire thread serves the whole app** (`capture/thread.rs`, through `Capture::shared()`, which never blocks).
+- **State that outlives a connection** (clipboard bridge, audio backend, `SharedFrame`, layout, visibility, microphone and camera wishes, accepted certificate) is carried across reconnects in `session/reconnect.rs`. New per-session state usually belongs there too.
+- **Engine types have no serde derives.** `profiles/file.rs` maps the TOML format to `Profile`, and `profiles/rdpfile.rs` maps `.rdp` files.
+
+## Performance
+
+Low CPU and latency are a feature. Changes on the frame path keep to these rules:
+
+- **No full-frame copy per update.** Only damaged rectangles are copied into pooled buffers (`session/framebuffer.rs`).
+- **Never read frame buffers back on the CPU.** Pool buffers are dmabufs where possible (`session/frame_memory.rs`), and reading GPU-visible memory is very slow.
+- **At most one texture per displayed frame.** Textures are built on a window's frame-clock tick, never directly on `FrameReady`.
+- **Nothing blocks the session loop or the GTK main loop.** Device work runs on worker threads, and keyring calls are awaited.
+- **Measure before and after.** The `graphics traffic` and `frame presentation` log lines report throughput and frame timing (`REMOTINI_STATS_INTERVAL`), and `REMOTINI_FRAME_BUFFERS=memory` compares against heap buffers.
+
+## Where to change things
+
+| Task | Files |
+| --- | --- |
+| New connection setting | `Profile` (`profiles/mod.rs`), `profiles/file.rs`, `profiles/connect.rs` → `ConnectParams`, the form (`ui/connect/form.rs`), `.rdp` mapping if any (`profiles/rdpfile.rs`) |
+| New command-line option | `cli.rs` (parsing, `USAGE`), `LaunchOptions` (`ui/mod.rs`), README |
+| New UI → session request | `SessionCommand` (`session/mod.rs`), handled in `session/active.rs`; decide whether it survives a reconnect |
+| New session → UI notice | `SessionEvent` (`session/mod.rs`), handled in `ui/remote/controller.rs` |
+| Connector config, channels, TLS, NLA | `session/connect.rs` |
+| Certificate trust | `session/trust.rs`, `ui/remote/dialogs.rs` |
+| Reconnect policy, error classification | `session/reconnect.rs` |
+| Graphics pipeline failures | `session/fallback.rs`; tile reuse across reconnects in `session/tile_cache.rs` |
+| Frame buffers (heap, udmabuf, GBM) | `session/frame_memory.rs`; texture building in `ui/remote/texture.rs` |
+| Resize and monitor layout | `session/resize.rs`, `session/layout.rs`; which windows go on which monitors in `ui/remote/plan.rs`, `geometry.rs` |
+| Microphone, camera | `session/microphone.rs`, `session/camera.rs`, `capture/`; UI in `ui/remote/capture.rs`, `ui/devices.rs` |
+| Keyboard, mouse, shortcuts | `ui/remote/input.rs`, `keymap.rs` (evdev → RDP scancodes) |
+| Session window chrome | `ui/remote/window.rs`, `header.rs`, `reconnect.rs` (overlay), `dialogs.rs` |
+| Connect window | `ui/connect/`: `list.rs`, `form.rs`, `signin.rs` (password prompt, keyring), `import_export.rs` |
+| Keyring | `profiles/secrets.rs` (`oo7`) |
+| Styles, shared widget builders | `ui/style.css`, `ui/widgets.rs` |
+
+## Rules
+
+- **Keep the `io::Error` in the error chain** at every network failure. Reconnect retries only errors with a transient-kind `io::Error` in the `anyhow` chain. Use `connect::net_error` or `.context()`, never `anyhow!("...")`. A connection that closes during sign-in is deliberately not transient: retrying a rejected password can lock the account.
+- **Write every `ResponseFrame` from `ActiveStage`, in order.** They carry acknowledgements; dropping one stalls graphics.
+- **IronRDP rectangles are inclusive:** width is `right - left + 1`.
+- **Publish the exact rectangles from `ActiveStage::take_damage_regions`.** A `GraphicsUpdate` only carries their union.
+- **Set `support_dyn_vc_gfx_protocol` only when the `GraphicsPipelineClient` channel is registered,** or the desktop stays blank.
+- **Audio and microphone need a no-op `Rdpdr`** attached; Windows opens audio channels only if the client offers device redirection.
+- **During reactivation, only I/O-channel PDUs go to the activation sequence;** everything else goes to `ActiveStage::process`. Input that arrives meanwhile is held and sent afterwards.
+- **The trust decision happens after TLS and before CredSSP or Client Info.** `ironrdp_tls::upgrade` accepts any certificate, so no credentials may be sent before `session/trust.rs` decides.
+- **The clipboard bridge and audio backend are created once per session,** and `Clipboard::channel()` and `SharedPlayback::static_channel()` are called for each new connector.
+- **Display Control often opens only after logon.** Resize requests wait for it (`session/resize.rs`).
+- **Session header buttons must not take focus on click,** or keys stop reaching the remote computer. Pack them with `header::pack_button`.
+- **Accessibility:** `AdwActionRow`, `AdwButtonRow` and `GtkCheckButton` have no AT-SPI action. Give a row a real `GtkButton` as its activatable widget (`widgets::activatable_row`), and use `AdwSwitchRow` instead of a check button.
+- **KWin stops ticking windows it doesn't draw** (minimized, other desktop, locked screen). The controller relies on that to detect hidden windows and pause graphics (`SetVisible`), and to restore all minimized windows together (`Controller::follow_suspended`).

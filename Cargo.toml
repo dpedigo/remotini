@@ -1,0 +1,83 @@
+[package]
+name = "remotini"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A Wayland-first RDP client built on GTK4 and IronRDP"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/dpedigo/remotini"
+publish = false
+
+[dependencies]
+ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", features = [
+    "connector",
+    "session",
+    "graphics",
+    "input",
+    "pdu",
+    "svc",
+    "dvc",
+    "displaycontrol",
+    "cliprdr",
+    "rdpdr",
+    "rdpsnd",
+] }
+ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+# Without the default Opus and AAC codecs: Windows servers do not offer Opus.
+ironrdp-rdpsnd-native = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", default-features = false }
+ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", features = ["rustls"] }
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+# libloading: use the system OpenH264, not Cisco's downloaded binary (see session/h264.rs).
+openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+openh264-sys2 = { version = "0.9", default-features = false }
+ironrdp-rdpfile = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+ironrdp-propertyset = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+ironrdp-rdpeai = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+ironrdp-rdpecam = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+# Encodes the black frame for a camera that is off.
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+# Local microphones and cameras. Builds against the system libpipewire (pipewire-devel).
+pipewire = "0.10"
+
+gtk = { package = "gtk4", version = "0.11.5", features = ["v4_24"] }
+adw = { package = "libadwaita", version = "0.9.2", features = ["v1_10"] }
+
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+anyhow = "1"
+# Frame buffers the GPU can show without copying (session/frame_memory.rs): udmabuf and
+# dmabuf ioctls, and libgbm loaded at run time.
+libc = "0.2"
+libloading = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+smallvec = "1"
+# TCP keepalive tuning (tokio only exposes an on/off switch).
+socket2 = { version = "0.6", features = ["all"] }
+async-channel = "2"
+sha2 = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+# Without tokio: `zbus` drives its D-Bus connections itself, so the UI awaits keyring calls directly.
+oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+# Paused time for the reconnect timing tests.
+tokio = { version = "1", features = ["test-util"] }
+
+[lints.rust]
+unused_qualifications = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

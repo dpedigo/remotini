@@ -1,0 +1,63 @@
+/* Remotini's own styles; everything else comes from libadwaita. */
+
+/* Reconnect overlay: a dark scrim over the last frame, with a centred card. The card is opaque
+   on purpose: libadwaita's .card is translucent, and the remote desktop shows through its text. */
+.remotini-scrim {
+  background-color: rgba(0, 0, 0, 0.6);
+}
+
+.remotini-reconnect-card {
+  background-color: @window_bg_color;
+  color: @window_fg_color;
+  border-radius: 12px;
+  padding: 24px 32px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
+}
+
+/* Header bar in full screen: only as wide as its contents, centred, hanging from the top edge
+   over the remote desktop. The minimum width matches MIN_BAR_WIDTH in ui/remote/header.rs. */
+headerbar.remotini-fullscreen-bar {
+  min-width: 360px;
+  background-color: @headerbar_bg_color;
+  border-radius: 0 0 12px 12px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  margin: 0 12px 12px 12px;
+}
+
+/* Microphone and camera buttons in the session header. Off is dimmed; a remote application asking
+   for an off device gets a dot; sending is red; a device that should work but doesn't is amber. */
+image.remotini-capture-off {
+  opacity: 0.55;
+}
+
+.remotini-capture-badge {
+  background-color: @accent_bg_color;
+  border-radius: 999px;
+  min-width: 8px;
+  min-height: 8px;
+  margin: 2px;
+}
+
+image.remotini-capture-live {
+  color: #e01b24;
+}
+
+image.remotini-capture-problem {
+  color: @warning_color;
+}
+
+/* Fullscreen indicator: a dark pill with a red dot and the icons of the devices sending. It sits
+   over the remote desktop, so it is dark whatever the theme. */
+.remotini-capture-pill {
+  background-color: rgba(0, 0, 0, 0.6);
+  color: white;
+  border-radius: 999px;
+  padding: 6px 12px;
+}
+
+.remotini-capture-dot {
+  background-color: #e01b24;
+  border-radius: 999px;
+  min-width: 8px;
+  min-height: 8px;
+}
