@@ -6,11 +6,13 @@
 //! side fails to compile until it is mapped here. Missing keys, at any level, take their defaults;
 //! unknown keys are ignored.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use super::{Monitors, Profile, ShortcutMode, SignIn};
 use crate::capture::DeviceChoice;
-use crate::session::{Effects, Reconnect, VisualEffects};
+use crate::session::{Effects, Reconnect, SharedFolder, VisualEffects};
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +43,8 @@ pub(super) struct ProfileFile {
     /// Only with `visual_effects = "custom"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     effects: Option<EffectsFile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shared_folders: Vec<SharedFolderFile>,
 }
 
 impl Default for ProfileFile {
@@ -68,6 +72,7 @@ impl From<&Profile> for ProfileFile {
             shortcuts,
             reconnect,
             prevent_lock,
+            shared_folders,
             password_saved,
         } = profile;
         let (monitors, chosen_monitors) = match monitors {
@@ -102,6 +107,7 @@ impl From<&Profile> for ProfileFile {
             reconnect: (*reconnect).into(),
             prevent_lock: *prevent_lock,
             effects,
+            shared_folders: shared_folders.iter().map(SharedFolderFile::from).collect(),
         }
     }
 }
@@ -128,6 +134,7 @@ impl From<ProfileFile> for Profile {
             reconnect,
             prevent_lock,
             effects,
+            shared_folders,
         } = file;
         let monitors = match monitors {
             MonitorsFile::Single => Monitors::Single,
@@ -166,6 +173,10 @@ impl From<ProfileFile> for Profile {
             shortcuts,
             reconnect: reconnect.into(),
             prevent_lock,
+            shared_folders: shared_folders
+                .into_iter()
+                .filter_map(SharedFolderFile::into_folder)
+                .collect(),
             password_saved,
         }
     }
@@ -268,6 +279,32 @@ impl From<EffectsFile> for Effects {
     }
 }
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SharedFolderFile {
+    name: String,
+    path: PathBuf,
+}
+
+impl From<&SharedFolder> for SharedFolderFile {
+    fn from(folder: &SharedFolder) -> Self {
+        let SharedFolder { name, path } = folder;
+        Self {
+            name: name.clone(),
+            path: path.clone(),
+        }
+    }
+}
+
+impl SharedFolderFile {
+    /// The folder, unless the name or the path is empty.
+    fn into_folder(self) -> Option<SharedFolder> {
+        let Self { name, path } = self;
+        let name = name.trim().to_owned();
+        (!name.is_empty() && !path.as_os_str().is_empty()).then_some(SharedFolder { name, path })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct ReconnectFile {
@@ -336,6 +373,14 @@ full_window_drag = false
 menu_animations = false
 themes = false
 cursor_shadow = false
+
+[[shared_folders]]
+name = "Documents"
+path = "/home/jdoe/Documents"
+
+[[shared_folders]]
+name = "Scans"
+path = "/mnt/scans"
 "#;
 
     fn office() -> Profile {
@@ -358,6 +403,16 @@ cursor_shadow = false
                 minutes: 7,
             },
             prevent_lock: true,
+            shared_folders: vec![
+                SharedFolder {
+                    name: "Documents".into(),
+                    path: "/home/jdoe/Documents".into(),
+                },
+                SharedFolder {
+                    name: "Scans".into(),
+                    path: "/mnt/scans".into(),
+                },
+            ],
             password_saved: true,
             ..Profile::default()
         }
@@ -458,5 +513,22 @@ cursor_shadow = false
             Monitors::Chosen(vec!["DP-1".into()])
         );
         assert_eq!(read("monitors = \"chosen\"\n").monitors, Monitors::Single);
+    }
+
+    #[test]
+    fn incomplete_shared_folders_are_dropped_not_fatal() {
+        let file: ProfileFile = toml::from_str(
+            "[[shared_folders]]\npath = \"/srv\"\n\n\
+             [[shared_folders]]\nname = \"Nowhere\"\n\n\
+             [[shared_folders]]\nname = \" Scans \"\npath = \"/mnt/scans\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Profile::from(file).shared_folders,
+            [SharedFolder {
+                name: "Scans".into(),
+                path: "/mnt/scans".into(),
+            }]
+        );
     }
 }

@@ -223,7 +223,10 @@ enum FetchStep {
     Start,
     Wait,
     /// The last read failed a short time ago: why, and when to read again.
-    Failed { message: String, retry_at: Instant },
+    Failed {
+        message: String,
+        retry_at: Instant,
+    },
 }
 
 /// What to do about a camera whose formats are not cached, given the last read.

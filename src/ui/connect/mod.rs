@@ -5,6 +5,7 @@
 //! with what it holds, saved or not. Connecting from the list loads the connection into the form
 //! without showing it, so both paths build the session the same way.
 
+mod folders;
 mod form;
 mod import_export;
 mod list;
@@ -42,7 +43,8 @@ pub fn present(app: &adw::Application, options: &super::LaunchOptions) {
         || options.password.is_some()
         || options.login_screen
         || options.monitors.is_some()
-        || options.fullscreen.is_some();
+        || options.fullscreen.is_some()
+        || !options.share.is_empty();
     let loaded = match &options.target {
         Some(Target::Saved(saved)) => {
             window.open_form(Some(saved));
@@ -79,6 +81,9 @@ pub fn present(app: &adw::Application, options: &super::LaunchOptions) {
     }
     if let Some(fullscreen) = options.fullscreen {
         window.display.fullscreen.set_active(fullscreen);
+    }
+    for folder in &options.share {
+        window.advanced.folders.add(folder.clone());
     }
 
     // Used by the first Connect to this connection instead of asking.
@@ -384,6 +389,14 @@ impl ConnectWindow {
             self,
             move |_| this.attempt_connect()
         ));
+        self.advanced
+            .folders
+            .add_button
+            .connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| this.choose_folders_to_share()
+            ));
         for row in [
             &self.general.host,
             &self.general.name,

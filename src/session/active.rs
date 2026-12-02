@@ -20,6 +20,7 @@ use ironrdp::pdu::rdp::capability_sets::InputFlags;
 use ironrdp::pdu::rdp::headers::ShareDataPdu;
 use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
 use ironrdp::pdu::rdp::suppress_output::SuppressOutputPdu;
+use ironrdp::rdpdr::Rdpdr;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
@@ -35,6 +36,7 @@ use tokio::time::Instant;
 use super::camera::CameraLink;
 use super::clipboard::{self, ClipboardQueue};
 use super::connect::{Connected, Stream, net_error};
+use super::drives::{self, DriveCompletions};
 use super::fallback::{self, DecodeDrops, DropVerdict, GraphicsFailed};
 use super::layout;
 use super::microphone::Microphone;
@@ -121,6 +123,10 @@ pub(super) async fn run(
     session.stats = GraphicsStats::new(pipeline);
     session.idle.enabled = prevent_lock;
     session.local_addr = Some(local_addr);
+    session.drive_completions = session
+        .stage
+        .get_svc_processor::<Rdpdr>()
+        .and_then(drives::completions);
     session.announce_connected();
     let result = match session.start().await {
         Ok(()) => session.event_loop(&mut reader, commands, clipboard).await,
@@ -170,6 +176,8 @@ enum Step {
     /// A microphone or camera was plugged in or removed, the camera's formats were read, or it is
     /// time to subscribe to device changes again or to read the camera's formats again.
     DevicesChanged,
+    /// Shared folders have answers to send.
+    DrivesAnswered,
 }
 
 /// The microphone and camera of one connection.
@@ -303,6 +311,7 @@ struct Session<'a> {
     decode_drops: DecodeDrops,
     local_addr: Option<std::net::SocketAddr>,
     capture: CaptureLinks,
+    drive_completions: Option<DriveCompletions>,
 }
 
 /// Keeps the remote session from locking or going idle (`prevent_lock`).
@@ -423,6 +432,7 @@ impl<'a> Session<'a> {
             decode_drops: DecodeDrops::default(),
             local_addr: None,
             capture,
+            drive_completions: None,
         }
     }
 
@@ -512,7 +522,8 @@ impl<'a> Session<'a> {
                 () = sleep_until(nudge_at) => Step::IdleNudge,
                 messages = self.capture.uplink.recv() => Step::Uplink(messages),
                 () = devices_changed(&mut self.capture.devices_changed) => Step::DevicesChanged,
-                () = formats_read(&self.capture.formats_read) => Step::DevicesChanged,
+                () = notified(&self.capture.formats_read) => Step::DevicesChanged,
+                () = notified(&self.drive_completions) => Step::DrivesAnswered,
                 () = sleep_until(resubscribe_at) => Step::DevicesChanged,
                 () = sleep_until(formats_retry_at) => Step::DevicesChanged,
                 () = sleep_until(closing_at) => {
@@ -552,6 +563,10 @@ impl<'a> Session<'a> {
                 }
                 Step::DevicesChanged => {
                     self.sync_capture().await?;
+                    Flow::Continue
+                }
+                Step::DrivesAnswered => {
+                    self.send_drive_answers().await?;
                     Flow::Continue
                 }
             };
@@ -870,6 +885,33 @@ impl<'a> Session<'a> {
             Ok(bytes) => self.write(&bytes).await,
             Err(error) => {
                 tracing::warn!(%error, "dropping microphone or camera data that could not be encoded");
+                Ok(())
+            }
+        }
+    }
+
+    /// Sends what the shared folders answered. Dropped while disconnecting.
+    async fn send_drive_answers(&mut self) -> anyhow::Result<()> {
+        let Some(rdpdr) = self.stage.get_svc_processor_mut::<Rdpdr>() else {
+            return Ok(());
+        };
+        let answers = match rdpdr.poll_deferred_messages() {
+            Ok(answers) => answers,
+            Err(error) => {
+                tracing::warn!(%error, "could not take the shared folders' answers");
+                return Ok(());
+            }
+        };
+        if answers.is_empty() || self.closing.is_some() {
+            return Ok(());
+        }
+        match self
+            .stage
+            .process_svc_messages_by_name(&Rdpdr::NAME, answers)
+        {
+            Ok(bytes) => self.write(&bytes).await,
+            Err(error) => {
+                tracing::warn!(%error, "dropping shared folder answers that could not be encoded");
                 Ok(())
             }
         }
@@ -1404,8 +1446,8 @@ async fn recv_clipboard(queue: &mut Option<ClipboardQueue>) -> Option<ClipboardM
     }
 }
 
-/// Waits until the camera's formats were read; pends forever without a camera.
-async fn formats_read(notify: &Option<Arc<tokio::sync::Notify>>) {
+/// Waits until `notify` is notified; pends forever without one.
+async fn notified(notify: &Option<Arc<tokio::sync::Notify>>) {
     match notify {
         Some(notify) => notify.notified().await,
         None => std::future::pending().await,

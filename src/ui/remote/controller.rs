@@ -665,6 +665,20 @@ impl Controller {
     /// Handles every event except `Ended`, which ends [`Self::run_events`].
     fn on_event(self: &Rc<Self>, event: SessionEvent) {
         match event {
+            SessionEvent::FoldersNotShared { names } => {
+                if let Some(primary) = self.primary() {
+                    let title = match names.as_slice() {
+                        [name] => format!("Not sharing “{name}”: the folder isn't available"),
+                        _ => format!(
+                            "Not sharing {}: the folders aren't available",
+                            names.join(", ")
+                        ),
+                    };
+                    primary
+                        .overlay
+                        .add_toast(adw::Toast::builder().title(title).use_markup(false).build());
+                }
+            }
             SessionEvent::Capture(activity) => {
                 let kind = activity.kind;
                 if let Some(state) = self.capture[kind].borrow_mut().as_mut() {

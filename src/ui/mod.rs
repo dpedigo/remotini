@@ -29,6 +29,8 @@ pub struct LaunchOptions {
     pub password: Option<Password>,
     /// Ask for classic bitmap updates instead of the graphics pipeline (H.264).
     pub classic_graphics: bool,
+    /// Folders to add to the form's shared folders.
+    pub share: Vec<PathBuf>,
 }
 
 /// What the command line names to connect to.

@@ -2,7 +2,7 @@
 //! No GTK.
 
 use std::io::{IsTerminal as _, Read as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::profiles::{self, Monitors, ProfileStore};
 use crate::ui::{LaunchOptions, Password, Target};
@@ -26,6 +26,8 @@ Options:
                    default), all, or connector names separated by commas (DP-1,HDMI-A-1)
   --fullscreen     Open the session windows full screen, each on its monitor
   --windowed       Open the session windows as normal windows
+  --share FOLDER   Share this folder with the remote computer, as a drive named after it.
+                   Can be given more than once
   --classic-graphics
                    Ask for classic bitmap updates instead of the graphics pipeline (H.264)
   --list           Print the names of the saved connections, one per line
@@ -148,6 +150,17 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--windowed" => {
                 no_value()?;
                 options.fullscreen = Some(false);
+            }
+            "--share" => {
+                let folder = PathBuf::from(value("a folder")?);
+                if !folder.is_dir() {
+                    return Err(format!("No folder at {}", folder.display()));
+                }
+                // Absolute, as the form shows it and a saved connection keeps it.
+                let folder = std::path::absolute(&folder)
+                    .map_err(|e| format!("Can't share {}: {e}", folder.display()))?;
+                crate::session::check_shared_path(&folder)?;
+                options.share.push(folder);
             }
             "--classic-graphics" => {
                 no_value()?;
@@ -384,6 +397,22 @@ mod tests {
         assert!(error(&[""]).contains("empty"));
         assert!(error(&["--password", "x", "--password-stdin", "h"]).contains("can't be combined"));
         assert!(error(&["--monitors", ""]).starts_with("--monitors expects"));
+    }
+
+    #[test]
+    fn shares_existing_folders_as_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let parsed = run(&["--share", path, "--share=.", "h"]);
+        assert_eq!(
+            parsed.options.share,
+            [
+                dir.path().to_owned(),
+                std::env::current_dir().unwrap().join(".")
+            ]
+        );
+        let missing = dir.path().join("missing");
+        assert!(error(&["--share", missing.to_str().unwrap(), "h"]).starts_with("No folder at"));
     }
 
     #[test]

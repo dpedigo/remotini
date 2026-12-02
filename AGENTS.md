@@ -25,7 +25,7 @@ ui/remote/controller.rs ◄── SessionEvent (async_channel) ── session th
 - **Engine and UI are split.** `session/`, `profiles/`, `capture/`, `cli.rs`, `storage.rs` and `sync.rs` don't use GTK. The contract between engine and UI is `session/mod.rs`: `ConnectParams` in, `SessionCommand` in, `SessionEvent` out.
 - **Each session runs on its own thread** with a single-threaded tokio runtime. `session/mod.rs` loops connect → active → reconnect; `session/active.rs` is the `select!` loop of a live connection. The UI runs on the GTK main loop and receives events with `glib::spawn_future_local`.
 - **Pixels go through `SharedFrame`** (`session/framebuffer.rs`), never through messages. The session writes damage into it and sends `FrameReady`; the controller takes the frame on the next frame-clock tick of a session window, so one texture is built per displayed frame.
-- **Other threads reach the session loop through queues:** PipeWire callbacks (microphone, camera) through `session/uplink.rs`, the clipboard through its own unbounded queue (`session/clipboard.rs`; the command channel drops commands while connecting). The session loop never blocks on a device; opening and closing streams runs on worker threads (`session/devices.rs`).
+- **Other threads reach the session loop through queues:** PipeWire callbacks (microphone, camera) through `session/uplink.rs`, the clipboard through its own unbounded queue (`session/clipboard.rs`; the command channel drops commands while connecting). The session loop never blocks on a device; opening and closing streams runs on worker threads (`session/devices.rs`). Shared folders do their file I/O on one worker thread per folder and wake the loop to send the answers (`session/drives.rs`).
 - **One PipeWire thread serves the whole app** (`capture/thread.rs`, through `Capture::shared()`, which never blocks).
 - **State that outlives a connection** (clipboard bridge, audio backend, `SharedFrame`, layout, visibility, microphone and camera wishes, accepted certificate) is carried across reconnects in `session/reconnect.rs`. New per-session state usually belongs there too.
 - **Engine types have no serde derives.** `profiles/file.rs` maps the TOML format to `Profile`, and `profiles/rdpfile.rs` maps `.rdp` files.
@@ -54,10 +54,11 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 | Graphics pipeline failures | `session/fallback.rs`; tile reuse across reconnects in `session/tile_cache.rs` |
 | Frame buffers (heap, udmabuf, GBM) | `session/frame_memory.rs`; texture building in `ui/remote/texture.rs` |
 | Resize and monitor layout | `session/resize.rs`, `session/layout.rs`; which windows go on which monitors in `ui/remote/plan.rs`, `geometry.rs` |
+| Shared folders | `session/drives.rs`; the form's group in `ui/connect/folders.rs` |
 | Microphone, camera | `session/microphone.rs`, `session/camera.rs`, `capture/`; UI in `ui/remote/capture.rs`, `ui/devices.rs` |
 | Keyboard, mouse, shortcuts | `ui/remote/input.rs`, `keymap.rs` (evdev → RDP scancodes) |
 | Session window chrome | `ui/remote/window.rs`, `header.rs`, `reconnect.rs` (overlay), `dialogs.rs` |
-| Connect window | `ui/connect/`: `list.rs`, `form.rs`, `signin.rs` (password prompt, keyring), `import_export.rs` |
+| Connect window | `ui/connect/`: `list.rs`, `form.rs`, `folders.rs` (shared folders), `signin.rs` (password prompt, keyring), `import_export.rs` |
 | Keyring | `profiles/secrets.rs` (`oo7`) |
 | Styles, shared widget builders | `ui/style.css`, `ui/widgets.rs` |
 
@@ -68,7 +69,7 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 - **IronRDP rectangles are inclusive:** width is `right - left + 1`.
 - **Publish the exact rectangles from `ActiveStage::take_damage_regions`.** A `GraphicsUpdate` only carries their union.
 - **Set `support_dyn_vc_gfx_protocol` only when the `GraphicsPipelineClient` channel is registered,** or the desktop stays blank.
-- **Audio and microphone need a no-op `Rdpdr`** attached; Windows opens audio channels only if the client offers device redirection.
+- **Audio and microphone need an `Rdpdr` channel** attached; Windows opens audio channels only if the client offers device redirection. `drives::channel` builds it: it serves the shared folders, or announces no devices when there are none.
 - **During reactivation, only I/O-channel PDUs go to the activation sequence;** everything else goes to `ActiveStage::process`. Input that arrives meanwhile is held and sent afterwards.
 - **The trust decision happens after TLS and before CredSSP or Client Info.** `ironrdp_tls::upgrade` accepts any certificate, so no credentials may be sent before `session/trust.rs` decides.
 - **The clipboard bridge and audio backend are created once per session,** and `Clipboard::channel()` and `SharedPlayback::static_channel()` are called for each new connector.

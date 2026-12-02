@@ -276,6 +276,8 @@ pub(super) struct Carryover {
     /// on every connection and hourly, and a stale cookie only means a normal logon. Its `Debug`
     /// hides the secret.
     pub auto_reconnect_cookie: Option<ServerAutoReconnect>,
+    /// The shared folders last reported missing ([`super::SessionEvent::FoldersNotShared`]).
+    pub missing_folders: Vec<String>,
 }
 
 /// How waiting for the next attempt ended.

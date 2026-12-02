@@ -7,6 +7,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
+use super::folders::FolderRows;
 use super::{ConnectWindow, LIST_TAG};
 use crate::capture::DeviceKind;
 use crate::profiles::{Monitors, Profile, Saved, ShortcutMode, SignIn, parse_endpoint, secrets};
@@ -326,6 +327,7 @@ pub(super) struct AdvancedRows {
     pub(super) audio: adw::SwitchRow,
     pub(super) microphone: DeviceRows,
     pub(super) camera: DeviceRows,
+    pub(super) folders: Rc<FolderRows>,
     pub(super) shortcuts: adw::ComboRow,
     pub(super) prevent_lock: adw::SwitchRow,
     pub(super) reconnect: adw::SwitchRow,
@@ -356,6 +358,7 @@ pub(super) fn advanced_page() -> (AdvancedRows, gtk::ScrolledWindow) {
         .build();
     microphone.add_to(&devices_group);
     camera.add_to(&devices_group);
+    let folders = FolderRows::new();
 
     let labels: Vec<&str> = SHORTCUT_CHOICES.iter().map(|&(_, label)| label).collect();
     let shortcuts = adw::ComboRow::builder()
@@ -394,6 +397,7 @@ pub(super) fn advanced_page() -> (AdvancedRows, gtk::ScrolledWindow) {
     let page = form_page(&[
         &resources_group,
         &devices_group,
+        &folders.group,
         &input_group,
         &reconnect_group,
     ]);
@@ -402,6 +406,7 @@ pub(super) fn advanced_page() -> (AdvancedRows, gtk::ScrolledWindow) {
         audio,
         microphone,
         camera,
+        folders,
         shortcuts,
         prevent_lock,
         reconnect,
@@ -571,6 +576,7 @@ impl ConnectWindow {
             row.connect_active_notify(move |_| changed());
         }
         *self.display.chosen_changed.borrow_mut() = Some(Rc::clone(&changed));
+        self.advanced.folders.set_changed(Rc::clone(&changed));
         let switches = self.display.effects.all().into_iter().chain([
             &self.display.fullscreen,
             &self.advanced.clipboard,
@@ -623,6 +629,7 @@ impl ConnectWindow {
         self.advanced
             .camera
             .show(profile.camera, &profile.camera_device);
+        self.advanced.folders.show(&profile.shared_folders);
         self.advanced.prevent_lock.set_active(profile.prevent_lock);
         self.advanced
             .shortcuts
@@ -744,6 +751,7 @@ impl ConnectWindow {
                 minutes: minutes_from(self.advanced.minutes.value()),
             },
             prevent_lock: self.advanced.prevent_lock.is_active(),
+            shared_folders: self.advanced.folders.read(),
             password_saved: self.password_saved(),
         }
     }

@@ -55,6 +55,7 @@ impl Profile {
             reconnect: self.reconnect,
             graphics_pipeline,
             prevent_lock: self.prevent_lock,
+            shared_folders: self.shared_folders.clone(),
         })
     }
 }

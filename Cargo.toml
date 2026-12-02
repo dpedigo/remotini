@@ -24,6 +24,7 @@ ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", fe
 ] }
 ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
 # Without the default Opus and AAC codecs: Windows servers do not offer Opus.
+ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
 ironrdp-rdpsnd-native = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", default-features = false }
 ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
 ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", features = ["rustls"] }

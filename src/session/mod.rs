@@ -11,6 +11,7 @@ mod camera;
 mod clipboard;
 mod connect;
 mod devices;
+mod drives;
 mod fallback;
 mod frame_memory;
 mod framebuffer;
@@ -24,6 +25,7 @@ mod tile_cache;
 mod trust;
 mod uplink;
 
+pub use drives::{SharedFolder, check_path as check_shared_path};
 pub use frame_memory::{FrameMemory, LINEAR, XB24};
 pub use framebuffer::{FrameDamage, FrameUpdate, Rect, SharedFrame, TakeCost};
 pub use stats::{Reporter, Timing};
@@ -73,6 +75,8 @@ pub struct ConnectParams {
     /// Keep the remote session from locking or going idle: after [`active::IDLE_NUDGE_AFTER`]
     /// without input, send a mouse move to where the pointer already is.
     pub prevent_lock: bool,
+    /// Local folders the remote computer sees as drives.
+    pub shared_folders: Vec<SharedFolder>,
 }
 
 #[cfg(test)]
@@ -97,6 +101,7 @@ impl ConnectParams {
             reconnect: Reconnect::default(),
             graphics_pipeline: true,
             prevent_lock: false,
+            shared_folders: Vec::new(),
         }
     }
 }
@@ -407,6 +412,11 @@ pub enum SessionEvent {
     },
     /// What a microphone or camera is doing, sent whenever that changes.
     Capture(CaptureActivity),
+    /// Shared folders that aren't there, or didn't answer in time, so the connection goes without
+    /// them. Sent before `Connected`, and on a reconnect only when the list changed.
+    FoldersNotShared {
+        names: Vec<String>,
+    },
     /// The session ended. `error` is true when it ended because of a failure;
     /// `credentials_rejected` when that failure was the server rejecting the user name or password.
     Ended {

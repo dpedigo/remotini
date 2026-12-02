@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 
 use crate::capture::DeviceChoice;
-use crate::session::{Reconnect, VisualEffects};
+use crate::session::{Reconnect, SharedFolder, VisualEffects};
 
 /// Which local monitors a session uses. Each one gets its own window and remote monitor; whether
 /// the windows start fullscreen is [`Profile::fullscreen`].
@@ -113,6 +113,8 @@ pub struct Profile {
     pub reconnect: Reconnect,
     /// Keep the remote session from locking while the user is idle.
     pub prevent_lock: bool,
+    /// Local folders the remote computer sees as drives.
+    pub shared_folders: Vec<SharedFolder>,
     /// A password for this connection is in the keyring, filed under the connection's id.
     pub password_saved: bool,
 }
@@ -136,6 +138,7 @@ impl Default for Profile {
             shortcuts: ShortcutMode::default(),
             reconnect: Reconnect::default(),
             prevent_lock: false,
+            shared_folders: Vec::new(),
             password_saved: false,
         }
     }

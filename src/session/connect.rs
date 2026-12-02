@@ -37,6 +37,7 @@ use tokio::time::Instant;
 use super::audio::SharedPlayback;
 use super::camera::{Camera, CameraLink};
 use super::clipboard::Clipboard;
+use super::drives::{self, SharedFolder};
 use super::h264::SystemOpenH264;
 use super::layout::{self, MonitorPlan};
 use super::microphone::Microphone;
@@ -124,12 +125,14 @@ pub(super) async fn connect(
         desired,
         accepted_certificate,
         auto_reconnect_cookie,
+        missing_folders,
     } = carry;
     let connecting = connect_inner(
         params,
         channels,
         accepted_certificate,
         auto_reconnect_cookie.as_ref(),
+        missing_folders,
         events,
     );
     tokio::pin!(connecting);
@@ -154,14 +157,30 @@ async fn connect_inner(
     channels: &Channels<'_>,
     accepted_certificate: &mut Option<String>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    missing_folders: &mut Vec<String>,
     events: &async_channel::Sender<SessionEvent>,
 ) -> anyhow::Result<Outcome> {
-    let tcp = connect_tcp(&params.host, params.port).await?;
+    // Checking the shared folders can take as long as a slow mount allows: meanwhile, not after.
+    let (tcp, folders) = tokio::join!(
+        connect_tcp(&params.host, params.port),
+        drives::existing(&params.shared_folders),
+    );
+    let tcp = tcp?;
     tracing::info!(host = %params.host, port = params.port, "TCP connected");
+    // Told once, and again only when it changes: not at every reconnect.
+    if folders.missing != *missing_folders {
+        *missing_folders = folders.missing;
+        if !missing_folders.is_empty() {
+            let _ = events.try_send(SessionEvent::FoldersNotShared {
+                names: missing_folders.clone(),
+            });
+        }
+    }
 
     handshake(
         params,
         channels,
+        &folders.found,
         tcp,
         accepted_certificate,
         auto_reconnect_cookie,
@@ -297,6 +316,7 @@ fn describe_tcp_error(error: &io::Error, host: &str, port: u16) -> anyhow::Error
 async fn handshake(
     params: &ConnectParams,
     channels: &Channels<'_>,
+    shared_folders: &[SharedFolder],
     tcp: TcpStream,
     accepted_certificate: &mut Option<String>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
@@ -344,14 +364,16 @@ async fn handshake(
     if let Some(audio) = &channels.audio {
         connector.attach_static_channel(audio.static_channel());
     }
-    if channels.audio.is_some() || channels.microphone.is_some() {
-        // Windows only starts audio redirection (RDPSND, AUDIO_INPUT) when the client also offers
-        // device redirection (RDPDR), as mstsc, FreeRDP and ironrdp-client do. No devices are
-        // announced.
-        connector.attach_static_channel(ironrdp::rdpdr::Rdpdr::new(
-            Box::new(ironrdp::rdpdr::NoopRdpdrBackend),
-            client_name(),
-        ));
+    // Windows only starts audio redirection (RDPSND, AUDIO_INPUT) when the client also offers
+    // device redirection (RDPDR), as mstsc, FreeRDP and ironrdp-client do, with or without devices.
+    let audio_needs_rdpdr = channels.audio.is_some() || channels.microphone.is_some();
+    let rdpdr = drives::channel(shared_folders, client_name()).or_else(|| {
+        audio_needs_rdpdr.then(|| {
+            ironrdp::rdpdr::Rdpdr::new(Box::new(ironrdp::rdpdr::NoopRdpdrBackend), client_name())
+        })
+    });
+    if let Some(rdpdr) = rdpdr {
+        connector.attach_static_channel(rdpdr);
     }
     if let Some(clipboard) = channels.clipboard {
         connector.attach_static_channel(clipboard.channel());
