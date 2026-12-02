@@ -40,13 +40,23 @@ pub use crate::capture::{DeviceChoice, DeviceKind};
 
 pub const DEFAULT_RDP_PORT: u16 = 3389;
 
+/// A password that never appears in `Debug` output.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Password(pub String);
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Password(<redacted>)")
+    }
+}
+
 /// What the user asked to connect to.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ConnectParams {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub password: String,
+    pub password: Password,
     pub domain: Option<String>,
     /// Connect with TLS only (no NLA) and empty credentials, so the server shows its own login screen.
     pub login_screen: bool,
@@ -87,7 +97,7 @@ impl ConnectParams {
             host: "h".into(),
             port: 3389,
             username: "u".into(),
-            password: "p".into(),
+            password: Password("p".into()),
             domain: None,
             login_screen: false,
             desktop_size: (1280, 720),
@@ -219,30 +229,6 @@ pub struct MonitorSpec {
     pub height: u32,
     /// Desktop scale factor in percent (100 = no scaling).
     pub scale: u32,
-}
-
-impl fmt::Debug for ConnectParams {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConnectParams")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("username", &self.username)
-            .field("password", &"<redacted>")
-            .field("domain", &self.domain)
-            .field("login_screen", &self.login_screen)
-            .field("desktop_size", &self.desktop_size)
-            .field("scale_factor", &self.scale_factor)
-            .field("clipboard", &self.clipboard)
-            .field("audio", &self.audio)
-            .field("microphone", &self.microphone)
-            .field("camera", &self.camera)
-            .field("monitors", &self.monitors)
-            .field("visual_effects", &self.visual_effects)
-            .field("reconnect", &self.reconnect)
-            .field("graphics_pipeline", &self.graphics_pipeline)
-            .field("prevent_lock", &self.prevent_lock)
-            .finish()
-    }
 }
 
 /// A mouse pointer image sent by the server.

@@ -2,7 +2,6 @@
 //! drives.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -10,6 +9,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 use super::ConnectWindow;
+use crate::profiles;
 use crate::session::{SharedFolder, check_shared_path};
 use crate::ui::widgets::activatable_row;
 
@@ -66,19 +66,10 @@ impl FolderRows {
 
     /// Shares `path` under its own name, made unique, unless it is already shared.
     pub(super) fn add(self: &Rc<Self>, path: PathBuf) {
-        let name = {
-            let rows = self.rows.borrow();
-            if rows.iter().any(|(folder, _)| folder.path == path) {
-                return;
-            }
-            let taken: HashSet<String> = rows
-                .iter()
-                .map(|(folder, _)| folder.name.to_lowercase())
-                .collect();
-            unique_name(&base_name(&path), &taken)
-        };
-        self.push(SharedFolder { name, path });
-        self.notify_changed();
+        if let Some(folder) = profiles::new_shared_folder(&self.read(), path) {
+            self.push(folder);
+            self.notify_changed();
+        }
     }
 
     fn remove(&self, row: &adw::ActionRow) {
@@ -162,27 +153,6 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
         .build()
 }
 
-/// The folder's own name, or "Folder" for the root.
-fn base_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "Folder".to_owned())
-}
-
-/// `name`, or `name 2`, `name 3`… if another folder has it already. `taken` holds the other
-/// names in lower case: Windows ignores case.
-fn unique_name(name: &str, taken: &HashSet<String>) -> String {
-    let is_taken = |candidate: &str| taken.contains(&candidate.to_lowercase());
-    if !is_taken(name) {
-        return name.to_owned();
-    }
-    (2..)
-        .map(|n| format!("{name} {n}"))
-        .find(|candidate| !is_taken(candidate))
-        .expect("an unused number")
-}
-
 /// `path` with the home folder shown as `~`.
 fn display_path(path: &Path) -> String {
     let home = glib::home_dir();
@@ -190,23 +160,5 @@ fn display_path(path: &Path) -> String {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_are_made_unique_ignoring_case() {
-        let taken = HashSet::from(["documents".to_owned(), "documents 2".to_owned()]);
-        assert_eq!(unique_name("Music", &taken), "Music");
-        assert_eq!(unique_name("DOCUMENTS", &taken), "DOCUMENTS 3");
-    }
-
-    #[test]
-    fn base_name_of_the_root() {
-        assert_eq!(base_name(Path::new("/")), "Folder");
-        assert_eq!(base_name(Path::new("/home/a/Scans")), "Scans");
     }
 }

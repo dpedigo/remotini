@@ -13,6 +13,7 @@ pub mod secrets;
 
 pub use connect::{InitialDisplay, parse_endpoint};
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -160,6 +161,41 @@ impl Profile {
     pub fn same_account(&self, other: &Self) -> bool {
         self.host.trim() == other.host.trim() && self.username.trim() == other.username.trim()
     }
+}
+
+/// `path` as a drive named after the folder, made unique among `folders`; `None` if it is
+/// already shared.
+pub fn new_shared_folder(folders: &[SharedFolder], path: PathBuf) -> Option<SharedFolder> {
+    if folders.iter().any(|folder| folder.path == path) {
+        return None;
+    }
+    let taken: HashSet<String> = folders
+        .iter()
+        .map(|folder| folder.name.to_lowercase())
+        .collect();
+    let name = unique_name(&base_name(&path), &taken);
+    Some(SharedFolder { name, path })
+}
+
+/// The folder's own name; "Folder" for the root.
+fn base_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Folder".to_owned())
+}
+
+/// `name`, or `name 2`, `name 3`… if another folder has it already. `taken` holds the other
+/// names in lower case: Windows ignores case.
+fn unique_name(name: &str, taken: &HashSet<String>) -> String {
+    let is_taken = |candidate: &str| taken.contains(&candidate.to_lowercase());
+    if !is_taken(name) {
+        return name.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{name} {n}"))
+        .find(|candidate| !is_taken(candidate))
+        .expect("an unused number")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,6 +348,31 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_names_are_made_unique_ignoring_case() {
+        let taken = HashSet::from(["documents".to_owned(), "documents 2".to_owned()]);
+        assert_eq!(unique_name("Music", &taken), "Music");
+        assert_eq!(unique_name("DOCUMENTS", &taken), "DOCUMENTS 3");
+    }
+
+    #[test]
+    fn base_name_of_the_root() {
+        assert_eq!(base_name(Path::new("/")), "Folder");
+        assert_eq!(base_name(Path::new("/home/a/Scans")), "Scans");
+    }
+
+    #[test]
+    fn a_folder_is_shared_once() {
+        let mut folders = Vec::new();
+        for path in ["/a/Docs", "/b/docs"] {
+            let folder = new_shared_folder(&folders, path.into()).unwrap();
+            folders.push(folder);
+        }
+        assert_eq!(new_shared_folder(&folders, "/a/Docs".into()), None);
+        let names: Vec<&str> = folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Docs", "docs 2"]);
+    }
 
     #[test]
     fn parses_monitor_arguments() {

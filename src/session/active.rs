@@ -8,7 +8,7 @@ use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::connector::connection_activation::{
     ConnectionActivationFactory, ConnectionActivationState,
 };
-use ironrdp::connector::{ConnectionResult, DesktopSize, Sequence as _};
+use ironrdp::connector::{DesktopSize, Sequence as _};
 use ironrdp::core::WriteBuf;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::{Database, Operation, Scancode, synchronize_event};
@@ -97,36 +97,7 @@ pub(super) async fn run(
     events: &async_channel::Sender<SessionEvent>,
     frame: &Arc<SharedFrame>,
 ) -> anyhow::Result<String> {
-    let Connected {
-        framed,
-        result,
-        scale_factor,
-        plan,
-        pipeline,
-        local_addr,
-        prevent_lock,
-        uplink,
-        microphone,
-        camera,
-    } = connected;
-    let (mut reader, writer) = split_tokio_framed(framed);
-    let capture = CaptureLinks::new(uplink, microphone, camera);
-    let mut session = Session::new(
-        result,
-        writer,
-        events,
-        frame,
-        carry,
-        Resizer::new(scale_factor, plan),
-        capture,
-    );
-    session.stats = GraphicsStats::new(pipeline);
-    session.idle.enabled = prevent_lock;
-    session.local_addr = Some(local_addr);
-    session.drive_completions = session
-        .stage
-        .get_svc_processor::<Rdpdr>()
-        .and_then(drives::completions);
+    let (mut session, mut reader) = Session::new(connected, events, frame, carry);
     session.announce_connected();
     let result = match session.start().await {
         Ok(()) => session.event_loop(&mut reader, commands, clipboard).await,
@@ -309,7 +280,8 @@ struct Session<'a> {
     /// A full redraw was already requested after the user signed in on this connection.
     logon_redrawn: bool,
     decode_drops: DecodeDrops,
-    local_addr: Option<std::net::SocketAddr>,
+    /// The local end of the connection, to notice when the network took its address away.
+    local_addr: std::net::SocketAddr,
     capture: CaptureLinks,
     drive_completions: Option<DriveCompletions>,
 }
@@ -383,15 +355,26 @@ impl OutputState {
 }
 
 impl<'a> Session<'a> {
+    /// The session of a new connection, and the reader for its loop.
     fn new(
-        result: ConnectionResult,
-        writer: Writer,
+        connected: Connected,
         events: &'a async_channel::Sender<SessionEvent>,
         frame: &'a Arc<SharedFrame>,
         carry: &'a mut Carryover,
-        resizer: Resizer,
-        capture: CaptureLinks,
-    ) -> Self {
+    ) -> (Self, Reader) {
+        let Connected {
+            framed,
+            result,
+            scale_factor,
+            plan,
+            pipeline,
+            local_addr,
+            prevent_lock,
+            uplink,
+            microphone,
+            camera,
+        } = connected;
+        let (reader, writer) = split_tokio_framed(framed);
         let desktop = Desktop::new(result.desktop_size, result.input_flags);
         let output = OutputState::new(result.suppress_output_support, result.refresh_rect_support);
         if !output.supported {
@@ -411,8 +394,13 @@ impl<'a> Session<'a> {
         }
         .build();
         stage.set_window_support_level(result.window_support_level);
+        let drive_completions = stage
+            .get_svc_processor::<Rdpdr>()
+            .and_then(drives::completions);
+        let mut idle = IdleNudge::new();
+        idle.enabled = prevent_lock;
 
-        Self {
+        let session = Self {
             stage,
             desktop,
             writer,
@@ -420,20 +408,21 @@ impl<'a> Session<'a> {
             input: Database::new(),
             events,
             frame,
-            resizer,
+            resizer: Resizer::new(scale_factor, plan),
             closing: None,
             desired: &mut carry.desired,
             auto_reconnect_cookie: &mut carry.auto_reconnect_cookie,
-            idle: IdleNudge::new(),
+            idle,
             keep_old_frame: false,
-            stats: GraphicsStats::default(),
+            stats: GraphicsStats::new(pipeline),
             output,
             logon_redrawn: false,
             decode_drops: DecodeDrops::default(),
-            local_addr: None,
-            capture,
-            drive_completions: None,
-        }
+            local_addr,
+            capture: CaptureLinks::new(uplink, microphone, camera),
+            drive_completions,
+        };
+        (session, reader)
     }
 
     /// What a new connection starts with: all locks off, as the server's lock state is unknown, and
@@ -921,9 +910,7 @@ impl<'a> Session<'a> {
     /// VPN going down): it can't carry data any more, and TCP would only notice after
     /// `TCP_USER_TIMEOUT`.
     fn check_local_address(&self) -> anyhow::Result<()> {
-        let Some(local) = self.local_addr else {
-            return Ok(());
-        };
+        let local = self.local_addr;
         if self.closing.is_some() || address_is_assigned(local) {
             return Ok(());
         }

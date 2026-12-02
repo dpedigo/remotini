@@ -729,7 +729,7 @@ fn build_config(
     let (username, password) = if login_screen {
         (String::new(), String::new())
     } else {
-        (params.username.clone(), params.password.clone())
+        (params.username.clone(), params.password.0.clone())
     };
     // 100..=500 percent counts as a real scale factor; anything else means "unspecified".
     let scale_factor = plan.map_or(params.scale_factor, MonitorPlan::scale);

@@ -1,11 +1,11 @@
-//! The command line: parsing it, and finding the saved connection, `.rdp` file or host it names.
-//! No GTK.
+//! The command line: parsing it, finding the saved connection, `.rdp` file or host it names, and
+//! what it asks of the app (`LaunchOptions`, `Overrides`). No GTK.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 
-use crate::profiles::{self, Monitors, ProfileStore};
-use crate::ui::{LaunchOptions, Password, Target};
+use crate::profiles::{self, Monitors, Profile, ProfileStore, Saved, SignIn};
+use crate::session::Password;
 
 pub const USAGE: &str = "Usage: remotini [OPTIONS] [NAME | FILE.rdp | HOST[:PORT]]
        remotini --list | --version | --help
@@ -45,6 +45,78 @@ Shortcuts:
   connect form's Advanced page or use the keyboard button in the session header bar.
 
 Set REMOTINI_LOG (for example REMOTINI_LOG=debug) to change the log level.";
+
+/// How the app was asked to start.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    /// The connection given on the command line.
+    pub target: Option<Target>,
+    /// Connects right away instead of waiting for the Connect button.
+    pub connect: bool,
+    /// Used for the first connection to `target` instead of asking for the password.
+    pub password: Option<Password>,
+    /// Ask for classic bitmap updates instead of the graphics pipeline (H.264).
+    pub classic_graphics: bool,
+    /// What to change in the connection the form opens with.
+    pub overrides: Overrides,
+}
+
+/// Settings the command line changes in the connection the form opens with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overrides {
+    pub username: Option<String>,
+    /// Sign in on the remote login screen.
+    pub login_screen: bool,
+    pub monitors: Option<Monitors>,
+    pub fullscreen: Option<bool>,
+    /// Folders to share, in addition to the connection's.
+    pub share: Vec<PathBuf>,
+}
+
+impl Overrides {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn apply(&self, profile: &mut Profile) {
+        let Self {
+            username,
+            login_screen,
+            monitors,
+            fullscreen,
+            share,
+        } = self;
+        if let Some(username) = username {
+            profile.username.clone_from(username);
+        }
+        if *login_screen {
+            profile.sign_in = SignIn::LoginScreen;
+        }
+        if let Some(monitors) = monitors {
+            profile.monitors.clone_from(monitors);
+        }
+        if let Some(fullscreen) = *fullscreen {
+            profile.fullscreen = fullscreen;
+        }
+        for path in share {
+            let folders = &mut profile.shared_folders;
+            if let Some(folder) = profiles::new_shared_folder(folders, path.clone()) {
+                folders.push(folder);
+            }
+        }
+    }
+}
+
+/// What the command line names to connect to.
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// Opened for editing, or connected to with `--connect`.
+    Saved(Saved),
+    /// Imported as a new connection, or connected to with `--connect`.
+    File(PathBuf),
+    /// Connected to once; nothing is saved.
+    Host(String),
+}
 
 /// What the command line asks for.
 #[derive(Debug)]
@@ -125,7 +197,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 no_value()?;
                 options.connect = true;
             }
-            "--user" => options.username = Some(value("a name")?),
+            "--user" => options.overrides.username = Some(value("a name")?),
             "--password" => options.password = Some(Password(value("a password")?)),
             "--password-stdin" => {
                 no_value()?;
@@ -133,23 +205,23 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             "--login-screen" => {
                 no_value()?;
-                options.login_screen = true;
+                options.overrides.login_screen = true;
             }
             "--monitors" => {
                 const WHAT: &str = "single, all or connector names";
                 let monitors = value(WHAT)?;
-                options.monitors = Some(
+                options.overrides.monitors = Some(
                     Monitors::parse(&monitors)
                         .ok_or_else(|| format!("--monitors expects {WHAT}"))?,
                 );
             }
             "--fullscreen" => {
                 no_value()?;
-                options.fullscreen = Some(true);
+                options.overrides.fullscreen = Some(true);
             }
             "--windowed" => {
                 no_value()?;
-                options.fullscreen = Some(false);
+                options.overrides.fullscreen = Some(false);
             }
             "--share" => {
                 let folder = PathBuf::from(value("a folder")?);
@@ -160,7 +232,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 let folder = std::path::absolute(&folder)
                     .map_err(|e| format!("Can't share {}: {e}", folder.display()))?;
                 crate::session::check_shared_path(&folder)?;
-                options.share.push(folder);
+                options.overrides.share.push(folder);
             }
             "--classic-graphics" => {
                 no_value()?;
@@ -353,8 +425,8 @@ mod tests {
         let spaced = run(&["--user", "alice", "--monitors", "all", "host"]);
         let joined = run(&["--user=alice", "--monitors=all", "host"]);
         for parsed in [spaced, joined] {
-            assert_eq!(parsed.options.username.as_deref(), Some("alice"));
-            assert_eq!(parsed.options.monitors, Some(Monitors::All));
+            assert_eq!(parsed.options.overrides.username.as_deref(), Some("alice"));
+            assert_eq!(parsed.options.overrides.monitors, Some(Monitors::All));
             assert_eq!(parsed.target.as_deref(), Some("host"));
         }
         let password = run(&["--password=a=b", "h"]).options.password.unwrap();
@@ -405,7 +477,7 @@ mod tests {
         let path = dir.path().to_str().unwrap();
         let parsed = run(&["--share", path, "--share=.", "h"]);
         assert_eq!(
-            parsed.options.share,
+            parsed.options.overrides.share,
             [
                 dir.path().to_owned(),
                 std::env::current_dir().unwrap().join(".")
@@ -487,5 +559,46 @@ mod tests {
         assert_eq!(password_from("pw".into()).unwrap().0, "pw");
         assert_eq!(password_from(" pw \n\n".into()).unwrap().0, " pw \n");
         assert!(password_from("\n".into()).is_err());
+    }
+
+    #[test]
+    fn overrides_change_only_what_was_given() {
+        let saved = Profile {
+            username: "bob".into(),
+            fullscreen: true,
+            shared_folders: vec![crate::session::SharedFolder {
+                name: "Docs".into(),
+                path: "/a/Docs".into(),
+            }],
+            ..Profile::default()
+        };
+        let mut profile = saved.clone();
+        Overrides::default().apply(&mut profile);
+        assert_eq!(profile, saved);
+
+        let overrides = Overrides {
+            username: Some("alice".into()),
+            login_screen: true,
+            monitors: Some(Monitors::All),
+            fullscreen: Some(false),
+            share: vec!["/a/Docs".into(), "/b/Docs".into()],
+        };
+        assert!(!overrides.is_empty());
+        overrides.apply(&mut profile);
+        assert_eq!(profile.username, "alice");
+        assert_eq!(profile.sign_in, SignIn::LoginScreen);
+        assert_eq!(profile.monitors, Monitors::All);
+        assert!(!profile.fullscreen);
+        let names: Vec<&str> = profile
+            .shared_folders
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Docs", "Docs 2"],
+            "an already shared folder is not added again"
+        );
+        assert_eq!(profile.host, saved.host);
     }
 }

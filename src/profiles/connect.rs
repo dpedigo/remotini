@@ -1,7 +1,7 @@
 //! Turning a profile into what the session engine connects with.
 
 use super::{Profile, SignIn};
-use crate::session::{ConnectParams, DEFAULT_RDP_PORT, MonitorSpec};
+use crate::session::{ConnectParams, DEFAULT_RDP_PORT, MonitorSpec, Password};
 
 /// The desktop the session windows ask for at connect time, in physical pixels.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,14 +25,14 @@ impl Profile {
     /// The message to show when the host is missing or malformed.
     pub fn connect_params(
         &self,
-        password: String,
+        password: Password,
         display: &InitialDisplay,
         graphics_pipeline: bool,
     ) -> Result<ConnectParams, &'static str> {
         let (host, port) = parse_endpoint(&self.host)?;
         let login_screen = self.sign_in == SignIn::LoginScreen;
         let (domain, username, password) = if login_screen {
-            (None, String::new(), String::new())
+            (None, String::new(), Password::default())
         } else {
             let (domain, username) = split_domain(&self.username);
             (domain, username, password)
@@ -150,12 +150,12 @@ mod tests {
     #[test]
     fn carries_the_profile_and_display() {
         let params = profile()
-            .connect_params("secret".into(), &display(), true)
+            .connect_params(Password("secret".into()), &display(), true)
             .unwrap();
         assert_eq!((params.host.as_str(), params.port), ("fe80::1", 3390));
         assert_eq!(params.domain.as_deref(), Some("CORP"));
         assert_eq!(params.username, "jdoe");
-        assert_eq!(params.password, "secret");
+        assert_eq!(params.password.0, "secret");
         assert!(!params.login_screen);
         assert_eq!(params.desktop_size, (2560, 800));
         assert_eq!(params.scale_factor, 125);
@@ -171,11 +171,11 @@ mod tests {
         let mut profile = profile();
         profile.sign_in = SignIn::LoginScreen;
         let params = profile
-            .connect_params("secret".into(), &display(), false)
+            .connect_params(Password("secret".into()), &display(), false)
             .unwrap();
         assert!(params.login_screen);
         assert_eq!(params.username, "");
-        assert_eq!(params.password, "");
+        assert_eq!(params.password, Password::default());
         assert_eq!(params.domain, None);
         assert!(!params.graphics_pipeline);
     }
@@ -186,7 +186,7 @@ mod tests {
         profile.host = "host:0".into();
         assert_eq!(
             profile
-                .connect_params(String::new(), &display(), true)
+                .connect_params(Password::default(), &display(), true)
                 .unwrap_err(),
             "Invalid port"
         );

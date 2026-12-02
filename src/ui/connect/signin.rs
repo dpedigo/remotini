@@ -8,6 +8,7 @@ use gtk::glib;
 
 use super::ConnectWindow;
 use crate::profiles::{Saved, SignIn, parse_endpoint, secrets};
+use crate::session::Password;
 use crate::ui::remote::{self, Closed, SessionPlan};
 
 const CANCEL: &str = "cancel";
@@ -15,7 +16,7 @@ const CONNECT: &str = "connect";
 
 /// The password prompt's answer.
 struct Answer {
-    password: String,
+    password: Password,
     remember: bool,
 }
 
@@ -69,7 +70,7 @@ async fn ask_password(
 
     let response = dialog.clone().choose_future(Some(parent)).await;
     (response == CONNECT).then(|| Answer {
-        password: entry.text().to_string(),
+        password: Password(entry.text().to_string()),
         remember: remember.is_some_and(|row| row.is_active()),
     })
 }
@@ -111,8 +112,8 @@ impl ConnectWindow {
             self.ask_in_form(message);
             return;
         }
-        if self.selected_sign_in() == SignIn::LoginScreen {
-            self.start_session(String::new());
+        if self.general.sign_in.get() == SignIn::LoginScreen {
+            self.start_session(Password::default());
             return;
         }
         if self.general.username.text().trim().is_empty() {
@@ -121,7 +122,7 @@ impl ConnectWindow {
             return;
         }
         if let Some(launch) = self.launch_password.take() {
-            self.start_session(launch.password.0);
+            self.start_session(launch.password);
             return;
         }
         let saved_id = self
@@ -137,7 +138,7 @@ impl ConnectWindow {
                 None => None,
                 Some(id) => match secrets::load(&id).await {
                     Ok(Some(password)) => {
-                        this.start_session(password);
+                        this.start_session(Password(password));
                         return;
                     }
                     Ok(None) => Some("No saved password was found.".to_owned()),
@@ -181,8 +182,8 @@ impl ConnectWindow {
         self.start_session_remembering(answer.password, remember);
     }
 
-    async fn remember_password(self: &Rc<Self>, saved: &Saved, password: &str) {
-        match secrets::store(&saved.id, &saved.profile.name, password).await {
+    async fn remember_password(self: &Rc<Self>, saved: &Saved, password: &Password) {
+        match secrets::store(&saved.id, &saved.profile.name, &password.0).await {
             Ok(()) => self.set_password_saved(true),
             Err(error) => {
                 tracing::warn!(%error, "saving the password failed");
@@ -232,14 +233,14 @@ impl ConnectWindow {
         self.refresh_list();
     }
 
-    fn start_session(self: &Rc<Self>, password: String) {
+    fn start_session(self: &Rc<Self>, password: Password) {
         self.start_session_remembering(password, None);
     }
 
     /// Starts the session, and saves `password` for `remember` once the server has accepted it, so a
     /// mistyped password is never kept: reusing it on every connect would add failed logons
     /// toward an account lockout.
-    fn start_session_remembering(self: &Rc<Self>, password: String, remember: Option<Saved>) {
+    fn start_session_remembering(self: &Rc<Self>, password: Password, remember: Option<Saved>) {
         let pending = remember.map(|saved| (saved, password.clone()));
         let this = Rc::clone(self);
         let on_connected = move || {

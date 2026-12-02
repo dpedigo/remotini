@@ -21,13 +21,14 @@ use self::form::{
     AdvancedRows, DisplayRows, FormMode, GeneralRows, advanced_page, display_page, general_page,
 };
 use self::list::{ConnectionList, connections_page};
-use super::{Password, Target};
-use crate::profiles::{ProfileStore, Saved, SignIn};
+use crate::cli::{LaunchOptions, Target};
+use crate::profiles::{ProfileStore, Saved};
+use crate::session::Password;
 
 const LIST_TAG: &str = "connections";
 const FORM_TAG: &str = "form";
 
-pub fn present(app: &adw::Application, options: &super::LaunchOptions) {
+pub fn present(app: &adw::Application, options: &LaunchOptions) {
     let window = ConnectWindow::new(app);
     window.graphics_pipeline.set(!options.classic_graphics);
     window.refresh_list();
@@ -39,12 +40,7 @@ pub fn present(app: &adw::Application, options: &super::LaunchOptions) {
     // A saved connection opens for editing, a .rdp file is imported as a new connection, and a
     // host, or any other option, opens the form to connect once. The other options then override
     // what the form shows, and --connect connects with it.
-    let from_command_line = options.username.is_some()
-        || options.password.is_some()
-        || options.login_screen
-        || options.monitors.is_some()
-        || options.fullscreen.is_some()
-        || !options.share.is_empty();
+    let from_command_line = !options.overrides.is_empty() || options.password.is_some();
     let loaded = match &options.target {
         Some(Target::Saved(saved)) => {
             window.open_form(Some(saved));
@@ -67,23 +63,11 @@ pub fn present(app: &adw::Application, options: &super::LaunchOptions) {
         window.window.present();
         return;
     }
-    if let Some(username) = &options.username {
-        window.general.username.set_text(username);
-    }
-    if options.login_screen {
-        window
-            .general
-            .sign_in
-            .set_selected(form::sign_in_index(SignIn::LoginScreen));
-    }
-    if let Some(monitors) = &options.monitors {
-        window.show_monitors(monitors);
-    }
-    if let Some(fullscreen) = options.fullscreen {
-        window.display.fullscreen.set_active(fullscreen);
-    }
-    for folder in &options.share {
-        window.advanced.folders.add(folder.clone());
+    if !options.overrides.is_empty() {
+        let mut profile = window.read_profile();
+        options.overrides.apply(&mut profile);
+        window.fill_rows(&profile);
+        window.update_save_state();
     }
 
     // Used by the first Connect to this connection instead of asking.

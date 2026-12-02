@@ -44,8 +44,8 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 
 | Task | Files |
 | --- | --- |
-| New connection setting | `Profile` (`profiles/mod.rs`), `profiles/file.rs`, `profiles/connect.rs` → `ConnectParams`, the form (`ui/connect/form.rs`), `.rdp` mapping if any (`profiles/rdpfile.rs`) |
-| New command-line option | `cli.rs` (parsing, `USAGE`), `LaunchOptions` (`ui/mod.rs`), README |
+| New connection setting | `Profile` (`profiles/mod.rs`), `profiles/file.rs`, `profiles/connect.rs` → `ConnectParams`, the form (`ui/connect/form.rs`: build the row, fill it in `fill_rows`, read it in `read_profile`), `.rdp` mapping if any (`profiles/rdpfile.rs`) |
+| New command-line option | `cli.rs`: parsing, `USAGE`, and `LaunchOptions`, or `Overrides::apply` for one that changes a connection setting; README |
 | New UI → session request | `SessionCommand` (`session/mod.rs`), handled in `session/active.rs`; decide whether it survives a reconnect |
 | New session → UI notice | `SessionEvent` (`session/mod.rs`), handled in `ui/remote/controller.rs` |
 | Connector config, channels, TLS, NLA | `session/connect.rs` |
