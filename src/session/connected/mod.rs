@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
-use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::connector::DesktopSize;
 use ironrdp::connector::connection_activation::ConnectionActivationFactory;
 use ironrdp::graphics::image_processing::PixelFormat;
@@ -36,7 +35,7 @@ use tokio::time::Instant;
 
 use self::input::{IdleNudge, combo_operations, pause_events};
 use self::output::OutputState;
-use super::clipboard::{self, ClipboardQueue};
+use super::clipboard::{self, ClipboardQueue, Outgoing};
 use super::connect::{Connected, Stream};
 use super::devices::links::{Links, devices_changed};
 use super::drives::{self, DriveCompletions};
@@ -118,7 +117,7 @@ enum Step {
     Command(Option<SessionCommand>),
     ResizeDue,
     /// A message from the OS clipboard; `None` once its queue closed.
-    Clipboard(Option<ClipboardMessage>),
+    Clipboard(Option<Outgoing>),
     ClipboardHousekeeping,
     /// No input for [`input::IDLE_NUDGE_AFTER`] with `prevent_lock` on.
     IdleNudge,
@@ -853,7 +852,7 @@ fn capitalize(text: &str) -> String {
 }
 
 /// Waits for the next OS clipboard message; pends forever without a clipboard.
-async fn recv_clipboard(queue: &mut Option<ClipboardQueue>) -> Option<ClipboardMessage> {
+async fn recv_clipboard(queue: &mut Option<ClipboardQueue>) -> Option<Outgoing> {
     match queue {
         Some(queue) => queue.recv().await,
         None => std::future::pending().await,

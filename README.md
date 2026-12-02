@@ -13,7 +13,7 @@ On Wayland, apps can't place windows or span one window across monitors. Remotin
 - **Sign-in** with NLA (username and password), or on the remote login screen (TLS only).
 - **Server certificates** checked against the system trust store, then trusted on first use and pinned.
 - **Saved connections**, with passwords in the system keyring, and `.rdp` import and export.
-- **Clipboard** (text and images) and **audio** playback.
+- **Clipboard** (text and images) and **audio** playback. Files copied in a file manager on this computer can be pasted on the remote one, and files copied in File Explorer on the remote computer can be pasted in a file manager here (they are read from the remote computer as the file manager copies them). Files in both directions need a Wayland compositor with data-control (KDE Plasma, Sway, Hyprland; not GNOME). Files from the remote computer also need FUSE: `fusermount3` and `/dev/fuse`.
 - **Microphone and camera** redirection through PipeWire, switched on and off during the session.
 - **Shared folders:** local folders appear on the remote computer as drives.
 - **Automatic reconnect** after a network drop, for a set time.
