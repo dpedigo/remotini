@@ -5,36 +5,31 @@
 //! Decoded pixels are shared through [`SharedFrame`] instead of being sent per update, so the UI
 //! can coalesce many small damage rectangles into one texture update per displayed frame.
 
-mod active;
 mod audio;
-mod camera;
 mod clipboard;
 mod connect;
+mod connected;
 mod devices;
 mod drives;
-mod fallback;
-mod frame_memory;
-mod framebuffer;
-mod h264;
+mod graphics;
 mod layout;
-mod microphone;
 mod reconnect;
 mod resize;
-mod stats;
-mod tile_cache;
-mod trust;
-mod uplink;
 
 pub use drives::{SharedFolder, check_path as check_shared_path};
-pub use frame_memory::{FrameMemory, LINEAR, XB24};
-pub use framebuffer::{FrameDamage, FrameUpdate, Rect, SharedFrame, TakeCost};
-pub use stats::{Reporter, Timing};
+pub use graphics::frame_memory::{FrameMemory, LINEAR, XB24};
+pub use graphics::framebuffer::{FrameDamage, FrameUpdate, Rect, SharedFrame, TakeCost};
+pub use graphics::stats::{Reporter, Timing};
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ironrdp::input::Operation;
+
+use self::devices::camera::Camera;
+use self::devices::microphone::Microphone;
+use self::graphics::fallback;
 
 pub use crate::capture::{DeviceChoice, DeviceKind};
 
@@ -82,7 +77,7 @@ pub struct ConnectParams {
     /// Offer the graphics pipeline (EGFX), which carries H.264 when OpenH264 is installed. Off,
     /// the server sends classic bitmap updates.
     pub graphics_pipeline: bool,
-    /// Keep the remote session from locking or going idle: after [`active::IDLE_NUDGE_AFTER`]
+    /// Keep the remote session from locking or going idle: after [`connected::input::IDLE_NUDGE_AFTER`]
     /// without input, send a mouse move to where the pointer already is.
     pub prevent_lock: bool,
     /// Local folders the remote computer sees as drives.
@@ -495,11 +490,8 @@ fn run_thread(
             microphone: params
                 .microphone
                 .is_some()
-                .then(|| microphone::Microphone::new(events.clone())),
-            camera: params
-                .camera
-                .is_some()
-                .then(|| camera::Camera::new(events.clone())),
+                .then(|| Microphone::new(events.clone())),
+            camera: params.camera.is_some().then(|| Camera::new(events.clone())),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -600,7 +592,7 @@ async fn run_session(
                 {
                     reconnect::Waited::Cancelled => {
                         tracing::info!("disconnect requested while waiting to reconnect");
-                        return Ok(active::CLOSED_REASON.to_owned());
+                        return Ok(connected::CLOSED_REASON.to_owned());
                     }
                     // Asked to try again after stopping: a new outage with the full time.
                     reconnect::Waited::Retry { .. } if delay.is_none() => {
@@ -630,7 +622,7 @@ async fn run_session(
                 .await
             {
                 Ok(connect::Outcome::Connected(connected)) => connected,
-                Ok(connect::Outcome::Aborted) => return Ok(active::CLOSED_REASON.to_owned()),
+                Ok(connect::Outcome::Aborted) => return Ok(connected::CLOSED_REASON.to_owned()),
                 Ok(connect::Outcome::CertificateRejected) => {
                     return Ok("Certificate not trusted".to_owned());
                 }
@@ -645,7 +637,7 @@ async fn run_session(
                 Err(error) => return Err(error),
             };
         let started = tokio::time::Instant::now();
-        let result = active::run(
+        let result = connected::run(
             *connected,
             &mut clipboard_queue,
             &mut commands,

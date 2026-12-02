@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ironrdp::core::{ReadCursor, decode_cursor};
 use ironrdp::pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
 
-use super::Rect;
+use super::framebuffer::Rect;
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 const INTERVAL_VAR: &str = "REMOTINI_STATS_INTERVAL";
@@ -162,25 +162,25 @@ impl fmt::Display for UpdateCounts {
 
 /// Graphics pipeline commands by kind, counted by the pipeline's handler as they are applied.
 #[derive(Debug, Default)]
-pub(super) struct PipelineCounters {
-    pub(super) avc420: AtomicU64,
-    pub(super) avc444: AtomicU64,
+pub(in crate::session) struct PipelineCounters {
+    pub(in crate::session) avc420: AtomicU64,
+    pub(in crate::session) avc444: AtomicU64,
     /// ClearCodec, the lossless codec for text and UI.
-    pub(super) clear: AtomicU64,
-    pub(super) planar: AtomicU64,
+    pub(in crate::session) clear: AtomicU64,
+    pub(in crate::session) planar: AtomicU64,
     /// RemoteFX progressive tiles (WireToSurface2).
-    pub(super) progressive: AtomicU64,
-    pub(super) remotefx: AtomicU64,
-    pub(super) uncompressed: AtomicU64,
-    pub(super) alpha: AtomicU64,
-    pub(super) solid_fill: AtomicU64,
-    pub(super) surface_copy: AtomicU64,
-    pub(super) cache_to_surface: AtomicU64,
-    pub(super) frames: AtomicU64,
+    pub(in crate::session) progressive: AtomicU64,
+    pub(in crate::session) remotefx: AtomicU64,
+    pub(in crate::session) uncompressed: AtomicU64,
+    pub(in crate::session) alpha: AtomicU64,
+    pub(in crate::session) solid_fill: AtomicU64,
+    pub(in crate::session) surface_copy: AtomicU64,
+    pub(in crate::session) cache_to_surface: AtomicU64,
+    pub(in crate::session) frames: AtomicU64,
 }
 
 impl PipelineCounters {
-    pub(super) fn add(counter: &AtomicU64) {
+    pub(in crate::session) fn add(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -218,7 +218,7 @@ impl PipelineCounters {
 /// What the session thread did with graphics during one report period. Logged when the period ends
 /// and when the connection ends.
 #[derive(Debug, Default)]
-pub(super) struct GraphicsStats {
+pub(in crate::session) struct GraphicsStats {
     reporter: Reporter,
     counters: GraphicsCounters,
     /// Set when the graphics pipeline is offered.
@@ -251,7 +251,7 @@ impl GraphicsCounters {
 }
 
 impl GraphicsStats {
-    pub(super) fn new(pipeline: Option<Arc<PipelineCounters>>) -> Self {
+    pub(in crate::session) fn new(pipeline: Option<Arc<PipelineCounters>>) -> Self {
         Self {
             reporter: Reporter::new(),
             counters: GraphicsCounters::default(),
@@ -261,7 +261,12 @@ impl GraphicsStats {
 
     /// An X224 PDU, which carries the virtual channels; counted only while graphics flow, so audio
     /// and clipboard traffic alone don't start a report period.
-    pub(super) fn record_channel(&mut self, payload: &[u8], duration: Duration, graphics: bool) {
+    pub(in crate::session) fn record_channel(
+        &mut self,
+        payload: &[u8],
+        duration: Duration,
+        graphics: bool,
+    ) {
         if !graphics && self.counters.is_empty() {
             return;
         }
@@ -271,7 +276,7 @@ impl GraphicsStats {
         c.channels.record(duration);
     }
 
-    pub(super) fn record_fastpath(&mut self, payload: &[u8], decode: Duration) {
+    pub(in crate::session) fn record_fastpath(&mut self, payload: &[u8], decode: Duration) {
         self.begin();
         let c = &mut self.counters;
         c.pdus += 1;
@@ -280,7 +285,12 @@ impl GraphicsStats {
         c.decode.record(decode);
     }
 
-    pub(super) fn record_publish(&mut self, rects: &[Rect], duration: Duration, woke: bool) {
+    pub(in crate::session) fn record_publish(
+        &mut self,
+        rects: &[Rect],
+        duration: Duration,
+        woke: bool,
+    ) {
         self.begin();
         let c = &mut self.counters;
         c.publish.record(duration);
@@ -300,7 +310,7 @@ impl GraphicsStats {
     }
 
     /// Logs and resets the counters if the period is over.
-    pub(super) fn report_if_due(&mut self) {
+    pub(in crate::session) fn report_if_due(&mut self) {
         if let Some(elapsed) = self.reporter.due() {
             self.report(elapsed);
         }

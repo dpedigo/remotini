@@ -18,7 +18,7 @@ use ironrdp_tls::CertificateValidationCallback;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::{CertificateDecision, CertificateInfo, CertificateTrust, SessionEvent};
+use crate::session::{CertificateDecision, CertificateInfo, CertificateTrust, SessionEvent};
 
 /// One pinned certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

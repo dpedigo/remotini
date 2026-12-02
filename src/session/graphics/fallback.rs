@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 /// The graphics pipeline failed. Sits in the error chain of the session that ended because of it.
 #[derive(Debug)]
-pub(super) struct GraphicsFailed(pub String);
+pub(in crate::session) struct GraphicsFailed(pub String);
 
 impl fmt::Display for GraphicsFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -27,7 +27,7 @@ impl fmt::Display for GraphicsFailed {
 
 impl std::error::Error for GraphicsFailed {}
 
-pub(super) fn is_graphics_failure(error: &anyhow::Error) -> bool {
+pub(in crate::session) fn is_graphics_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<GraphicsFailed>())
 }
 
@@ -35,7 +35,7 @@ pub(super) fn is_graphics_failure(error: &anyhow::Error) -> bool {
 ///
 /// IronRDP errors record the source location they were created at, and every error of the
 /// pipeline client, including its decoding errors, is created in that crate.
-pub(super) fn raised_by_graphics_pipeline(error: &anyhow::Error) -> bool {
+pub(in crate::session) fn raised_by_graphics_pipeline(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         let location = if let Some(error) = cause.downcast_ref::<ironrdp::pdu::PduError>() {
             error.location()
@@ -53,7 +53,7 @@ const FALLBACK_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// What to do after the graphics pipeline failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Recovery {
+pub(in crate::session) enum Recovery {
     /// Connect again with the pipeline.
     Refresh,
     /// Connect again with classic graphics, for the rest of the session.
@@ -62,14 +62,14 @@ pub(super) enum Recovery {
 
 /// The session's record of pipeline failures.
 #[derive(Debug, Default)]
-pub(super) struct GraphicsHealth {
+pub(in crate::session) struct GraphicsHealth {
     last_failure: Option<Instant>,
 }
 
 impl GraphicsHealth {
     /// Records a failure at `now`. The first one, or one long after the previous, gets a new
     /// connection with the pipeline; a repeat within [`FALLBACK_WINDOW`] gets classic graphics.
-    pub(super) fn on_failure(&mut self, now: Instant) -> Recovery {
+    pub(in crate::session) fn on_failure(&mut self, now: Instant) -> Recovery {
         let repeated = self
             .last_failure
             .is_some_and(|last| now.saturating_duration_since(last) < FALLBACK_WINDOW);
@@ -91,7 +91,7 @@ const REDRAW_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What to do about updates the pipeline could not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DropVerdict {
+pub(in crate::session) enum DropVerdict {
     Ignore,
     /// A few were dropped: ask the server to repaint, which replaces the stale areas.
     Redraw,
@@ -101,7 +101,7 @@ pub(super) enum DropVerdict {
 
 /// Watches the pipeline client's count of updates it dropped because they did not decode.
 #[derive(Debug, Default)]
-pub(super) struct DecodeDrops {
+pub(in crate::session) struct DecodeDrops {
     /// The client's count when last observed.
     seen: u64,
     /// When each recent drop was noticed, oldest first, at most [`DROP_LIMIT`].
@@ -111,7 +111,7 @@ pub(super) struct DecodeDrops {
 
 impl DecodeDrops {
     /// Notes the client's current count of dropped updates.
-    pub(super) fn observe(&mut self, total: u64, now: Instant) -> DropVerdict {
+    pub(in crate::session) fn observe(&mut self, total: u64, now: Instant) -> DropVerdict {
         let new = total.saturating_sub(self.seen);
         self.seen = total;
         if new == 0 {
@@ -179,7 +179,7 @@ mod tests {
     fn a_failure_is_not_a_network_drop() {
         let error = anyhow::Error::new(GraphicsFailed("test".into()));
         assert!(is_graphics_failure(&error));
-        assert!(!super::super::reconnect::is_network_drop(&error));
+        assert!(!crate::session::reconnect::is_network_drop(&error));
         assert!(!is_graphics_failure(&pipeline_error()));
     }
 

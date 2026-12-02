@@ -67,6 +67,12 @@ pub(super) fn is_network_drop(error: &anyhow::Error) -> bool {
     transient_kind_in(error.as_ref()).is_some()
 }
 
+/// A network failure as an error that keeps an [`io::Error`] of `kind` in the chain, so that
+/// [`is_network_drop`] can recognise it.
+pub(super) fn net_error(kind: io::ErrorKind, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(io::Error::new(kind, message.into()))
+}
+
 /// The kind of the first transient [`io::Error`] in a `source()` chain, if any.
 pub(super) fn transient_kind_in(
     error: &(dyn std::error::Error + 'static),

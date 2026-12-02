@@ -1,28 +1,36 @@
-//! What microphone and camera redirection share: the wanted state, finding a device, telling the UI
-//! what a device is doing, and the threads that keep the session loop from waiting on devices.
+//! Microphone and camera redirection: [`microphone`] (MS-RDPEAI) and [`camera`] (MS-RDPECAM),
+//! [`uplink`], the queue that carries their data to the session loop, and [`links`], both of them
+//! as one connection uses them.
+//!
+//! This module holds what they share: the wanted state, finding a device, telling the UI what a
+//! device is doing, and the threads that keep the session loop from waiting on devices.
+
+pub(super) mod camera;
+pub(super) mod links;
+pub(super) mod microphone;
+pub(super) mod uplink;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-
-use crate::sync::LockExt;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{CaptureActivity, DeviceChoice, DeviceKind, SessionEvent};
 use crate::capture::{Capture, Device};
+use crate::session::{CaptureActivity, DeviceChoice, DeviceKind, SessionEvent};
+use crate::sync::LockExt;
 
 /// What the UI last asked of a microphone or camera ([`SessionCommand::SetCapture`]). Both start
 /// off.
 ///
 /// [`SessionCommand::SetCapture`]: super::SessionCommand::SetCapture
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct CaptureWish {
+pub(in crate::session) struct CaptureWish {
     pub on: bool,
     pub device: DeviceChoice,
 }
 
 /// The device `choice` designates now, or what to tell the user about why there is none.
-pub(super) fn find_device(kind: DeviceKind, choice: &DeviceChoice) -> Result<Device, String> {
+fn find_device(kind: DeviceKind, choice: &DeviceChoice) -> Result<Device, String> {
     let capture = shared_capture()?;
     capture
         .with_devices(|list| list.resolve(kind, choice).cloned())
@@ -30,7 +38,7 @@ pub(super) fn find_device(kind: DeviceKind, choice: &DeviceChoice) -> Result<Dev
 }
 
 /// The ids of the devices of `kind` present now, sorted; empty without PipeWire.
-pub(super) fn present_ids(kind: DeviceKind) -> Vec<String> {
+fn present_ids(kind: DeviceKind) -> Vec<String> {
     let Some(capture) = Capture::shared() else {
         return Vec::new();
     };
@@ -45,7 +53,7 @@ pub(super) fn present_ids(kind: DeviceKind) -> Vec<String> {
 }
 
 /// The app's PipeWire connection, or what to tell the user about why there is none.
-pub(super) fn shared_capture() -> Result<Capture, String> {
+fn shared_capture() -> Result<Capture, String> {
     Capture::shared().ok_or_else(|| "PipeWire is not available".to_owned())
 }
 
@@ -74,12 +82,12 @@ type Job = Box<dyn FnOnce() + Send>;
 /// local devices) and so must never run on the session loop. Jobs run in the order they were
 /// submitted. Cheap to clone; the thread ends when the last handle is gone.
 #[derive(Clone)]
-pub(super) struct Worker {
+struct Worker {
     jobs: mpsc::Sender<Job>,
 }
 
 impl Worker {
-    pub(super) fn new(name: &str) -> Self {
+    fn new(name: &str) -> Self {
         let (jobs, queue) = mpsc::channel::<Job>();
         let spawned = std::thread::Builder::new()
             .name(name.to_owned())
@@ -91,7 +99,7 @@ impl Worker {
         Self { jobs }
     }
 
-    pub(super) fn run(&self, job: impl FnOnce() + Send + 'static) {
+    fn run(&self, job: impl FnOnce() + Send + 'static) {
         if let Err(mpsc::SendError(job)) = self.jobs.send(Box::new(job)) {
             job();
         }
@@ -99,13 +107,13 @@ impl Worker {
 }
 
 /// A value that is dropped on a [`Worker`], for streams whose closing waits for PipeWire.
-pub(super) struct Offloaded<T: Send + 'static> {
+struct Offloaded<T: Send + 'static> {
     value: Option<T>,
     worker: Worker,
 }
 
 impl<T: Send + 'static> Offloaded<T> {
-    pub(super) fn new(value: T, worker: &Worker) -> Self {
+    fn new(value: T, worker: &Worker) -> Self {
         Self {
             value: Some(value),
             worker: worker.clone(),
@@ -124,24 +132,24 @@ impl<T: Send + 'static> Drop for Offloaded<T> {
 /// Stops a local stream's data synchronously. Closing a stream is queued on a [`Worker`] and takes
 /// a while; until it runs, PipeWire keeps calling the stream's callbacks. The callbacks hold a
 /// [`ValveHandle`] and drop what they get once the `Valve` is closed or dropped.
-pub(super) struct Valve {
+struct Valve {
     open: Arc<AtomicBool>,
 }
 
 /// The callbacks' side of a [`Valve`].
 #[derive(Clone)]
-pub(super) struct ValveHandle {
+struct ValveHandle {
     open: Arc<AtomicBool>,
 }
 
 impl Valve {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         Self {
             open: Arc::new(AtomicBool::new(true)),
         }
     }
 
-    pub(super) fn handle(&self) -> ValveHandle {
+    fn handle(&self) -> ValveHandle {
         ValveHandle {
             open: Arc::clone(&self.open),
         }
@@ -155,7 +163,7 @@ impl Drop for Valve {
 }
 
 impl ValveHandle {
-    pub(super) fn is_open(&self) -> bool {
+    fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
     }
 }
@@ -176,7 +184,7 @@ fn next_deadline(previous: Instant, now: Instant, interval: Duration) -> Instant
 
 /// A thread that calls a function every `interval` until dropped (silent microphone packets, black
 /// camera frames).
-pub(super) struct Paced {
+struct Paced {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -184,7 +192,7 @@ pub(super) struct Paced {
 impl Paced {
     /// Calls `tick` once per `interval`, the first time after one. The thread ends by itself when
     /// `tick` returns false.
-    pub(super) fn start(
+    fn start(
         name: &str,
         interval: Duration,
         mut tick: impl FnMut() -> bool + Send + 'static,
@@ -225,14 +233,14 @@ impl Drop for Paced {
 
 /// Sends [`SessionEvent::Capture`] whenever the activity of one kind of device changes. Usable from
 /// any thread.
-pub(super) struct ActivityReporter {
+struct ActivityReporter {
     kind: DeviceKind,
     events: async_channel::Sender<SessionEvent>,
     last: Mutex<CaptureActivity>,
 }
 
 impl ActivityReporter {
-    pub(super) fn new(kind: DeviceKind, events: async_channel::Sender<SessionEvent>) -> Self {
+    fn new(kind: DeviceKind, events: async_channel::Sender<SessionEvent>) -> Self {
         Self {
             kind,
             events,
@@ -247,7 +255,7 @@ impl ActivityReporter {
 
     /// Reports the activity unless it is what was reported last. A problem is only reported while
     /// the device is not live.
-    pub(super) fn report(&self, requested: bool, live: bool, problem: Option<String>) {
+    fn report(&self, requested: bool, live: bool, problem: Option<String>) {
         let activity = CaptureActivity {
             kind: self.kind,
             requested,

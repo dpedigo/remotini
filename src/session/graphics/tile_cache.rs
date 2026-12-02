@@ -55,7 +55,7 @@ struct Tiles {
 
 /// Every connection's saved tiles, the most recently saved last.
 #[derive(Debug, Default)]
-pub(super) struct Registry {
+struct Registry {
     stores: VecDeque<(StoreKey, Tiles)>,
 }
 

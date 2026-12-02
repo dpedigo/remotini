@@ -29,7 +29,7 @@ ironrdp-rdpsnd-native = { git = "https://github.com/Devolutions/IronRDP", rev = 
 ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
 ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", features = ["rustls"] }
 ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
-# libloading: use the system OpenH264, not Cisco's downloaded binary (see session/h264.rs).
+# libloading: use the system OpenH264, not Cisco's downloaded binary (see session/graphics/h264.rs).
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }
 ironrdp-rdpfile = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
@@ -46,7 +46,7 @@ adw = { package = "libadwaita", version = "0.9.2", features = ["v1_10"] }
 
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 anyhow = "1"
-# Frame buffers the GPU can show without copying (session/frame_memory.rs): udmabuf and
+# Frame buffers the GPU can show without copying (session/graphics/frame_memory.rs): udmabuf and
 # dmabuf ioctls, and libgbm loaded at run time.
 libc = "0.2"
 libloading = "0.8"

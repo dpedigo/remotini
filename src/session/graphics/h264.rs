@@ -33,7 +33,7 @@ const LIBRARIES: &[&str] = &["libopenh264.so.8", "libopenh264.so.7"];
 /// Check the headers again when the `openh264` crate moves to a newer OpenH264.
 const VERSIONS: std::ops::RangeInclusive<(u32, u32, u32)> = (2, 5, 1)..=(2, 7, u32::MAX);
 
-pub(super) struct SystemOpenH264 {
+pub(in crate::session) struct SystemOpenH264 {
     decoder: Decoder,
     /// The library that loaded, to create a fresh decoder on reset.
     library: &'static str,
@@ -45,7 +45,7 @@ pub(super) struct SystemOpenH264 {
 
 impl SystemOpenH264 {
     /// Loads the first installed OpenH264 library; the error lists what was tried.
-    pub(super) fn load() -> Result<Self, String> {
+    pub(in crate::session) fn load() -> Result<Self, String> {
         let mut failures = Vec::new();
         for &library in LIBRARIES {
             match Self::load_from(library) {
@@ -57,7 +57,7 @@ impl SystemOpenH264 {
     }
 
     /// A decoder from `library`, one of [`LIBRARIES`] (as [`Self::library`] returned it).
-    pub(super) fn load_from(library: &'static str) -> Result<Self, String> {
+    pub(in crate::session) fn load_from(library: &'static str) -> Result<Self, String> {
         let (decoder, version) = new_decoder(library)?;
         Ok(Self {
             decoder,
@@ -67,17 +67,17 @@ impl SystemOpenH264 {
         })
     }
 
-    pub(super) fn library(&self) -> &'static str {
+    pub(in crate::session) fn library(&self) -> &'static str {
         self.library
     }
 
-    pub(super) fn version(&self) -> &str {
+    pub(in crate::session) fn version(&self) -> &str {
         &self.version
     }
 }
 
 /// Debug builds only: with `REMOTINI_TEST_H264_FAILURE` set, every H.264 picture fails to decode,
-/// to test the fallback to classic graphics (`session/fallback.rs`).
+/// to test the fallback to classic graphics (`session/graphics/fallback.rs`).
 #[cfg(debug_assertions)]
 fn failure_injected() -> bool {
     static INJECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

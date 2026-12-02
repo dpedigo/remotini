@@ -1,25 +1,26 @@
-//! The active session loop: reads PDUs, decodes into the framebuffer, sends input and resizes.
+//! The loop of a live connection: reads PDUs, decodes into the framebuffer, sends input and
+//! resizes. It runs what `connect` produced ([`Connected`]) until the connection ends.
+//!
+//! Its parts: [`input`] (keys, pointer, idle nudge), [`output`] (Suppress Output, redraws),
+//! [`reactivation`] (the desktop changing after a resize), [`devices`] (microphone and camera).
+
+mod devices;
+pub(super) mod input;
+mod output;
+mod reactivation;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use ironrdp::cliprdr::backend::ClipboardMessage;
-use ironrdp::connector::connection_activation::{
-    ConnectionActivationFactory, ConnectionActivationState,
-};
-use ironrdp::connector::{DesktopSize, Sequence as _};
-use ironrdp::core::WriteBuf;
+use ironrdp::connector::DesktopSize;
+use ironrdp::connector::connection_activation::ConnectionActivationFactory;
 use ironrdp::graphics::image_processing::PixelFormat;
-use ironrdp::input::{Database, Operation, Scancode, synchronize_event};
+use ironrdp::input::Database;
 use ironrdp::pdu::Action;
-use ironrdp::pdu::geometry::InclusiveRectangle;
-use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
-use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp::pdu::rdp::capability_sets::InputFlags;
-use ironrdp::pdu::rdp::headers::ShareDataPdu;
 use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
-use ironrdp::pdu::rdp::suppress_output::SuppressOutputPdu;
 use ironrdp::rdpdr::Rdpdr;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{
@@ -33,21 +34,18 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 
-use super::camera::CameraLink;
+use self::input::{IdleNudge, combo_operations, pause_events};
+use self::output::OutputState;
 use super::clipboard::{self, ClipboardQueue};
-use super::connect::{Connected, Stream, net_error};
+use super::connect::{Connected, Stream};
+use super::devices::links::{Links, devices_changed};
 use super::drives::{self, DriveCompletions};
-use super::fallback::{self, DecodeDrops, DropVerdict, GraphicsFailed};
-use super::layout;
-use super::microphone::Microphone;
-use super::reconnect::{Absorbed, Carryover, Desired, Wanted, sleep_until};
+use super::graphics::fallback::{self, DecodeDrops, DropVerdict, GraphicsFailed};
+use super::graphics::framebuffer;
+use super::graphics::stats::GraphicsStats;
+use super::reconnect::{Absorbed, Carryover, Desired, Wanted, net_error, sleep_until};
 use super::resize::{Request, Resizer};
-use super::stats::GraphicsStats;
-use super::uplink::UplinkReceiver;
-use super::{
-    DeviceKind, KeyCombo, PointerShape, Rect, SessionCommand, SessionEvent, SharedFrame,
-    framebuffer,
-};
+use super::{PointerShape, Rect, SessionCommand, SessionEvent, SharedFrame};
 
 type Reader = TokioFramed<ReadHalf<Stream>>;
 type Writer = TokioFramed<WriteHalf<Stream>>;
@@ -60,27 +58,9 @@ const REDIRECT_UNSUPPORTED: &str =
 
 /// How long to wait for the server to acknowledge a disconnect before dropping the socket.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
-/// How long the server gets to complete a deactivation-reactivation sequence.
-const REACTIVATION_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// How long graphics may keep arriving after Suppress Output before it is sent again.
-const SUPPRESS_GRACE: Duration = Duration::from_secs(3);
 
 /// How often clipboard locks and transfers are checked for expiry.
 const CLIPBOARD_HOUSEKEEPING: Duration = Duration::from_secs(5);
-/// How long without input before `prevent_lock` nudges the pointer. Under a minute, the shortest
-/// lock and screen-saver timeout Windows offers.
-pub(super) const IDLE_NUDGE_AFTER: Duration = Duration::from_secs(50);
-
-const SCANCODE_LCTRL: Scancode = Scancode::from_u8(false, 0x1D);
-const SCANCODE_RCTRL: Scancode = Scancode::from_u8(true, 0x1D);
-const SCANCODE_LALT: Scancode = Scancode::from_u8(false, 0x38);
-const SCANCODE_DELETE: Scancode = Scancode::from_u8(true, 0x53);
-const SCANCODE_LSHIFT: Scancode = Scancode::from_u8(false, 0x2A);
-const SCANCODE_ESC: Scancode = Scancode::from_u8(false, 0x01);
-const SCANCODE_TAB: Scancode = Scancode::from_u8(false, 0x0F);
-const SCANCODE_LWIN: Scancode = Scancode::from_u8(true, 0x5B);
-const SCANCODE_PRINT_SCREEN: Scancode = Scancode::from_u8(true, 0x37);
 
 /// Runs until the session ends and returns a human-readable reason for a normal end, or the failure.
 ///
@@ -140,7 +120,7 @@ enum Step {
     /// A message from the OS clipboard; `None` once its queue closed.
     Clipboard(Option<ClipboardMessage>),
     ClipboardHousekeeping,
-    /// No input for [`IDLE_NUDGE_AFTER`] with `prevent_lock` on.
+    /// No input for [`input::IDLE_NUDGE_AFTER`] with `prevent_lock` on.
     IdleNudge,
     /// Microphone or camera data for a dynamic channel.
     Uplink(Vec<SvcMessage>),
@@ -149,87 +129,6 @@ enum Step {
     DevicesChanged,
     /// Shared folders have answers to send.
     DrivesAnswered,
-}
-
-/// The microphone and camera of one connection.
-struct CaptureLinks {
-    /// What their channels send, for the loop to write.
-    uplink: UplinkReceiver,
-    microphone: Option<Microphone>,
-    camera: Option<CameraLink>,
-    /// Changes of the devices present, while a microphone or camera is offered and PipeWire works.
-    devices_changed: Option<async_channel::Receiver<()>>,
-    /// Woken when the camera's formats were read, so it can be advertised.
-    formats_read: Option<Arc<tokio::sync::Notify>>,
-    /// When to try subscribing to device changes again, while that failed (PipeWire not running).
-    resubscribe_at: Instant,
-}
-
-/// How long after a failed subscription to device changes (PipeWire not available) to try again.
-const RESUBSCRIBE_AFTER: Duration = Duration::from_secs(5);
-
-impl CaptureLinks {
-    fn new(
-        uplink: UplinkReceiver,
-        microphone: Option<Microphone>,
-        camera: Option<CameraLink>,
-    ) -> Self {
-        let formats_read = camera.as_ref().map(CameraLink::formats_read);
-        let mut links = Self {
-            uplink,
-            microphone,
-            camera,
-            devices_changed: None,
-            formats_read,
-            resubscribe_at: Instant::now(),
-        };
-        links.subscribe(Instant::now(), watch_devices);
-        links
-    }
-
-    /// Whether a microphone or camera is offered, so device changes matter.
-    fn offered(&self) -> bool {
-        self.microphone.is_some() || self.camera.is_some()
-    }
-
-    /// Subscribes to device changes unless already done. `watch` is `None` while PipeWire isn't
-    /// available (it is restarted after a failure, with a delay): then it is tried again at
-    /// [`Self::resubscribe_deadline`] and whenever the capture is synced.
-    fn subscribe(
-        &mut self,
-        now: Instant,
-        watch: impl FnOnce() -> Option<async_channel::Receiver<()>>,
-    ) {
-        if !self.offered() || self.devices_changed.is_some() {
-            return;
-        }
-        self.devices_changed = watch();
-        if self.devices_changed.is_none() {
-            self.resubscribe_at = now + RESUBSCRIBE_AFTER;
-        }
-    }
-
-    /// When to read the camera's formats again after a failed read.
-    fn formats_retry_deadline(&self) -> Option<Instant> {
-        let at = self.camera.as_ref()?.formats_retry()?;
-        Some(Instant::from_std(at))
-    }
-
-    /// When [`Self::subscribe`] should be called again, if the subscription is missing.
-    fn resubscribe_deadline(&self) -> Option<Instant> {
-        (self.offered() && self.devices_changed.is_none()).then_some(self.resubscribe_at)
-    }
-}
-
-impl Drop for CaptureLinks {
-    fn drop(&mut self) {
-        if let Some(microphone) = &self.microphone {
-            microphone.release();
-        }
-        if let Some(camera) = &mut self.camera {
-            camera.release();
-        }
-    }
 }
 
 /// The negotiated desktop: the decoded image and what depends on the server's capabilities for it.
@@ -282,76 +181,8 @@ struct Session<'a> {
     decode_drops: DecodeDrops,
     /// The local end of the connection, to notice when the network took its address away.
     local_addr: std::net::SocketAddr,
-    capture: CaptureLinks,
+    capture: Links,
     drive_completions: Option<DriveCompletions>,
-}
-
-/// Keeps the remote session from locking or going idle (`prevent_lock`).
-struct IdleNudge {
-    enabled: bool,
-    /// When input was last sent, by the user or by a nudge.
-    last_input: Instant,
-    /// Whether the pointer was ever moved, so its position is where the server's pointer is.
-    pointer_placed: bool,
-}
-
-impl IdleNudge {
-    fn new() -> Self {
-        Self {
-            enabled: false,
-            last_input: Instant::now(),
-            pointer_placed: false,
-        }
-    }
-
-    /// When to nudge next, if nudging is on and the pointer position is known.
-    fn deadline(&self) -> Option<Instant> {
-        (self.enabled && self.pointer_placed).then(|| self.last_input + IDLE_NUDGE_AFTER)
-    }
-}
-
-/// Suppress Output: whether the server sends graphics. Whether the UI wants it to is
-/// [`Desired::hidden`].
-#[derive(Debug, Clone, Copy)]
-struct OutputState {
-    /// The server accepts Suppress Output PDUs (General Capability Set).
-    supported: bool,
-    /// The server accepts Refresh Rect PDUs (General Capability Set), the fallback for a redraw.
-    refresh_rect: bool,
-    /// When the server was last told to stop sending graphics; `None` while it is told to send.
-    suppressed_at: Option<Instant>,
-}
-
-/// Subscribes to changes of the local devices; `None` while PipeWire isn't available.
-fn watch_devices() -> Option<async_channel::Receiver<()>> {
-    crate::capture::Capture::shared().map(|capture| capture.watch())
-}
-
-impl OutputState {
-    fn new(supported: bool, refresh_rect: bool) -> Self {
-        Self {
-            supported,
-            refresh_rect,
-            suppressed_at: None,
-        }
-    }
-
-    /// Whether graphics arriving `now` mean the server ignored the last request to stop: still
-    /// arriving [`SUPPRESS_GRACE`] after it. Updates already on the way when it was sent don't count.
-    fn ignored(&self, now: Instant) -> bool {
-        self.suppressed_at
-            .is_some_and(|at| now.duration_since(at) >= SUPPRESS_GRACE)
-    }
-
-    fn suppressed(&self) -> bool {
-        self.suppressed_at.is_some()
-    }
-
-    /// The state to tell the server for `hidden`, if it differs from what it was last told.
-    fn change(&self, hidden: bool) -> Option<bool> {
-        let suppress = self.supported && hidden;
-        (suppress != self.suppressed()).then_some(suppress)
-    }
 }
 
 impl<'a> Session<'a> {
@@ -370,18 +201,11 @@ impl<'a> Session<'a> {
             pipeline,
             local_addr,
             prevent_lock,
-            uplink,
-            microphone,
-            camera,
+            capture,
         } = connected;
         let (reader, writer) = split_tokio_framed(framed);
         let desktop = Desktop::new(result.desktop_size, result.input_flags);
         let output = OutputState::new(result.suppress_output_support, result.refresh_rect_support);
-        if !output.supported {
-            tracing::info!(
-                "the server does not support Suppress Output; graphics keep flowing while hidden"
-            );
-        }
         let mut stage = ActiveStageBuilder {
             static_channels: result.static_channels,
             user_channel_id: result.user_channel_id,
@@ -397,8 +221,6 @@ impl<'a> Session<'a> {
         let drive_completions = stage
             .get_svc_processor::<Rdpdr>()
             .and_then(drives::completions);
-        let mut idle = IdleNudge::new();
-        idle.enabled = prevent_lock;
 
         let session = Self {
             stage,
@@ -412,14 +234,14 @@ impl<'a> Session<'a> {
             closing: None,
             desired: &mut carry.desired,
             auto_reconnect_cookie: &mut carry.auto_reconnect_cookie,
-            idle,
+            idle: IdleNudge::new(prevent_lock),
             keep_old_frame: false,
             stats: GraphicsStats::new(pipeline),
             output,
             logon_redrawn: false,
             decode_drops: DecodeDrops::default(),
             local_addr,
-            capture: CaptureLinks::new(uplink, microphone, camera),
+            capture,
             drive_completions,
         };
         (session, reader)
@@ -844,39 +666,11 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Makes the microphone and camera what the UI asked for, as far as this connection offers them.
-    /// Nothing here waits for a device: opening and closing happens in the background.
-    async fn sync_capture(&mut self) -> anyhow::Result<()> {
-        self.capture.subscribe(Instant::now(), watch_devices);
-        if let Some(microphone) = &self.capture.microphone {
-            microphone.apply(self.desired.capture(DeviceKind::Microphone));
-        }
-        let Some(camera) = &mut self.capture.camera else {
-            return Ok(());
-        };
-        let messages = camera.reconcile(self.desired.capture(DeviceKind::Camera), &mut self.stage);
-        self.send_uplink(messages).await
-    }
-
     /// Tells the server what the UI wants now: graphics on or off, and the microphone and camera.
     /// For when a connection becomes active and after a reactivation.
     async fn reapply_desired(&mut self) -> anyhow::Result<()> {
         self.apply_output_state().await?;
         self.sync_capture().await
-    }
-
-    /// Writes messages for a dynamic channel. Dropped while disconnecting.
-    async fn send_uplink(&mut self, messages: Vec<SvcMessage>) -> anyhow::Result<()> {
-        if messages.is_empty() || self.closing.is_some() {
-            return Ok(());
-        }
-        match self.stage.encode_dvc_messages(messages) {
-            Ok(bytes) => self.write(&bytes).await,
-            Err(error) => {
-                tracing::warn!(%error, "dropping microphone or camera data that could not be encoded");
-                Ok(())
-            }
-        }
     }
 
     /// Sends what the shared folders answered. Dropped while disconnecting.
@@ -919,140 +713,6 @@ impl<'a> Session<'a> {
             std::io::ErrorKind::AddrNotAvailable,
             "The network connection changed",
         ))
-    }
-
-    /// Tells the server to stop or resume sending graphics if that changed. Resuming names the whole
-    /// desktop, which the server then repaints.
-    async fn apply_output_state(&mut self) -> anyhow::Result<()> {
-        let Some(suppress) = self.output.change(self.desired.hidden) else {
-            return Ok(());
-        };
-        self.send_suppress_output(suppress).await?;
-        if suppress {
-            tracing::info!(
-                "no window shows the desktop; asked the server to stop sending graphics"
-            );
-        } else {
-            tracing::info!("a window shows the desktop again; asked the server to resume graphics");
-        }
-        Ok(())
-    }
-
-    /// Asks the server again to stop sending graphics, if it was asked before.
-    ///
-    /// Windows ignores Suppress Output sent right after a reconnect with the graphics pipeline,
-    /// even once the pipeline finished negotiating, and keeps sending graphics until the desktop
-    /// is shown. The same request sent a few seconds later works.
-    async fn repeat_suppress_output(&mut self) -> anyhow::Result<()> {
-        if !self.output.suppressed() || self.closing.is_some() {
-            return Ok(());
-        }
-        self.send_suppress_output(true).await?;
-        tracing::info!(
-            "graphics keep arriving while hidden; asked the server again to stop sending graphics"
-        );
-        Ok(())
-    }
-
-    /// Sends Suppress Output: stop sending graphics, or resume and repaint the whole desktop.
-    async fn send_suppress_output(&mut self, suppress: bool) -> anyhow::Result<()> {
-        let (width, height) = self.desktop.size;
-        let desktop_rect = (!suppress).then(|| InclusiveRectangle {
-            left: 0,
-            top: 0,
-            right: layout::saturating_u16(width.saturating_sub(1)),
-            bottom: layout::saturating_u16(height.saturating_sub(1)),
-        });
-        let mut buf = WriteBuf::new();
-        self.stage
-            .encode_static(
-                &mut buf,
-                ShareDataPdu::SuppressOutput(SuppressOutputPdu { desktop_rect }),
-            )
-            .context("Encoding a Suppress Output PDU failed")?;
-        self.write(buf.filled()).await?;
-        self.output.suppressed_at = suppress.then(Instant::now);
-        Ok(())
-    }
-
-    /// Asks the server to repaint the whole desktop: Suppress Output off and on, or Refresh Rect.
-    /// Skipped while output is suppressed or the session is closing: resuming repaints anyway, and
-    /// IronRDP's toggle ends by resuming.
-    async fn request_full_redraw(&mut self) -> anyhow::Result<()> {
-        if self.output.suppressed() || self.closing.is_some() {
-            return Ok(());
-        }
-        let (width, height) = self.desktop.size;
-        let frames = self
-            .stage
-            .request_full_redraw(
-                layout::saturating_u16(width),
-                layout::saturating_u16(height),
-                self.output.refresh_rect,
-                self.output.supported,
-            )
-            .context("Encoding a redraw request failed")?;
-        if frames.is_empty() {
-            tracing::debug!("the server supports neither Suppress Output nor Refresh Rect");
-        }
-        for frame in frames {
-            self.write(&frame).await?;
-        }
-        Ok(())
-    }
-
-    async fn send_operations(&mut self, operations: Vec<Operation>) -> anyhow::Result<Flow> {
-        if operations
-            .iter()
-            .any(|operation| matches!(operation, Operation::MouseMove(_)))
-        {
-            self.idle.pointer_placed = true;
-        }
-        let events = input_events(&mut self.input, operations);
-        self.send_input(&events).await
-    }
-
-    /// Moves the pointer to where it already is: Windows counts it as input, so the idle timer
-    /// that locks the session or shows the user as away starts over, and nothing visible happens.
-    async fn nudge(&mut self) -> anyhow::Result<Flow> {
-        tracing::debug!("no input for a while; nudging the pointer to keep the session awake");
-        let position = self.input.mouse_position();
-        let event = FastPathInputEvent::MouseEvent(MousePdu {
-            flags: PointerFlags::MOVE,
-            number_of_wheel_rotation_units: 0,
-            x_position: position.x,
-            y_position: position.y,
-        });
-        self.send_input(&[event]).await
-    }
-
-    async fn apply_sync_locks(
-        &mut self,
-        caps: bool,
-        num: bool,
-        scroll: bool,
-    ) -> anyhow::Result<Flow> {
-        let event = synchronize_event(scroll, num, caps, false);
-        self.send_input(&[event]).await
-    }
-
-    async fn send_input(&mut self, events: &[FastPathInputEvent]) -> anyhow::Result<Flow> {
-        if events.is_empty() {
-            return Ok(Flow::Continue);
-        }
-        self.idle.last_input = Instant::now();
-        if !self.desktop.fastpath_input {
-            tracing::debug!(
-                count = events.len(),
-                "dropping input: fast-path input not allowed by the server"
-            );
-            return Ok(Flow::Continue);
-        }
-        let outputs = self
-            .stage
-            .process_fastpath_input(&mut self.desktop.image, events)
-            .context("Encoding input failed")?;
-        self.handle_outputs(outputs).await
     }
 
     /// Graceful shutdown (MS-RDPBCGR 1.3.1.4): ask the server, then keep reading until it terminates.
@@ -1113,177 +773,6 @@ impl<'a> Session<'a> {
         } else {
             tracing::info!("Display Control is not open; the resize waits until it opens");
         }
-    }
-
-    // ---- reactivation ------------------------------------------------------------------------
-
-    /// Deactivation-Reactivation Sequence (MS-RDPBCGR 1.3.1.3), typically after a resize.
-    ///
-    /// A disconnect request during the sequence ends the session at once. Input that arrives
-    /// meanwhile is sent once the sequence has finished, so a key released during it does not stay
-    /// down on the server.
-    async fn reactivate(
-        &mut self,
-        reader: &mut Reader,
-        commands: &mut Commands,
-    ) -> anyhow::Result<Flow> {
-        tracing::debug!("running the deactivation-reactivation sequence");
-        // The sequence borrows `self`; commands meanwhile go to a copy written back afterwards.
-        let mut desired = self.desired.clone();
-        let mut latest_request = None;
-        let mut deferred = Vec::new();
-        let outcome = {
-            let sequence = tokio::time::timeout(REACTIVATION_TIMEOUT, self.run_activation(reader));
-            tokio::pin!(sequence);
-            loop {
-                tokio::select! {
-                    done = &mut sequence => break done,
-                    command = commands.recv() => match command {
-                        None | Some(SessionCommand::Disconnect) => {
-                            tracing::info!("disconnect requested during reactivation");
-                            return Ok(Flow::End(CLOSED_REASON.to_owned()));
-                        }
-                        Some(command) => match desired.absorb(&command) {
-                            Absorbed::Layout(request) => latest_request = Some(request),
-                            Absorbed::Noted => {}
-                            Absorbed::Unrelated => deferred.push(command),
-                        },
-                    },
-                }
-            }
-        };
-        // Kept even if the sequence failed: a reconnect then asks for the latest layout.
-        *self.desired = desired;
-        // A transient kind, so a server that stalls here gets a reconnect.
-        outcome.map_err(|_| {
-            net_error(
-                std::io::ErrorKind::TimedOut,
-                "Timed out waiting for the server to finish changing the desktop",
-            )
-        })??;
-
-        let now = Instant::now();
-        if let Some(request) = latest_request {
-            self.resizer.request(now, request);
-        }
-        self.desktop_changed(now);
-        // The reactivated server sends graphics again; tell it what the UI wants now. Capture
-        // commands received meanwhile were noted in `desired`.
-        self.reapply_desired().await?;
-        tracing::info!(
-            width = self.desktop.size.0,
-            height = self.desktop.size.1,
-            "desktop resized"
-        );
-        if !deferred.is_empty() {
-            tracing::debug!(
-                count = deferred.len(),
-                "sending input received during reactivation"
-            );
-        }
-        for command in deferred {
-            // Only input commands are deferred; sending input yields no Deactivate All.
-            if let Flow::End(reason) = self.on_command(command).await? {
-                return Ok(Flow::End(reason));
-            }
-        }
-        Ok(Flow::Continue)
-    }
-
-    /// Servers keep sending virtual channel data (audio, clipboard, dynamic channels) while they
-    /// reactivate, but IronRDP's activation step decodes every PDU as Share Control data and fails on
-    /// them. So each PDU is read here and only I/O-channel PDUs go to the sequence; other channels'
-    /// data goes to the active stage, which still owns their processors, and graphics for the old
-    /// desktop are dropped (the whole desktop is republished afterwards).
-    async fn run_activation(&mut self, reader: &mut Reader) -> anyhow::Result<()> {
-        let mut activation = self.factory.create();
-        let mut buf = WriteBuf::new();
-        loop {
-            buf.clear();
-            let written = if activation.next_pdu_hint().is_some() {
-                let (action, frame) = reader
-                    .read_pdu()
-                    .await
-                    .context("Connection lost while the server was changing the desktop")?;
-                if !is_activation_pdu(action, &frame, activation.io_channel_id()) {
-                    self.process_during_activation(action, &frame, reader)
-                        .await?;
-                    continue;
-                }
-                activation.step(&frame, reader.last_read_at(), &mut buf)
-            } else {
-                activation.step_no_input(&mut buf)
-            }
-            .context("Reactivating the session failed")?;
-            if written.size().is_some() {
-                self.write(buf.filled()).await?;
-            }
-            match activation.connection_activation_state() {
-                ConnectionActivationState::Finalized {
-                    desktop_size,
-                    share_id,
-                    input_flags,
-                    static_channel_chunk_size,
-                    enable_server_pointer,
-                    pointer_software_rendering,
-                    window_support_level,
-                    suppress_output_support,
-                    refresh_rect_support,
-                    ..
-                } => {
-                    let applied = self.stage.reactivate(
-                        activation.io_channel_id(),
-                        activation.user_channel_id(),
-                        share_id,
-                        enable_server_pointer,
-                        pointer_software_rendering,
-                        static_channel_chunk_size,
-                    );
-                    if !applied {
-                        bail!("The server proposed an invalid virtual channel chunk size");
-                    }
-                    self.stage.set_window_support_level(window_support_level);
-                    self.desktop = Desktop::new(desktop_size, input_flags);
-                    // A reactivated server starts out sending graphics.
-                    self.output = OutputState::new(suppress_output_support, refresh_rect_support);
-                    return Ok(());
-                }
-                ConnectionActivationState::Redirected { .. } => bail!(REDIRECT_UNSUPPORTED),
-                _ => {}
-            }
-        }
-    }
-
-    /// Handles a non-activation PDU that arrived during reactivation: channel data is processed (and
-    /// its replies sent) so channel state stays in sync; anything else is dropped.
-    async fn process_during_activation(
-        &mut self,
-        action: Action,
-        frame: &[u8],
-        reader: &Reader,
-    ) -> anyhow::Result<()> {
-        if action == Action::FastPath {
-            tracing::trace!("dropping a graphics update received during reactivation");
-            return Ok(());
-        }
-        let outputs = match self.stage.process(
-            &mut self.desktop.image,
-            action,
-            frame,
-            reader.last_read_at(),
-        ) {
-            Ok(outputs) => outputs,
-            Err(error) => {
-                tracing::debug!(%error, "dropping channel data received during reactivation");
-                return Ok(());
-            }
-        };
-        for output in outputs {
-            if let ActiveStageOutput::ResponseFrame(bytes) = output {
-                self.write(&bytes).await?;
-            }
-        }
-        Ok(())
     }
 
     // ---- plumbing ----------------------------------------------------------------------------
@@ -1349,69 +838,7 @@ fn whole_desktop((width, height): (u32, u32)) -> Rect {
     }
 }
 
-/// Applies `operations` to `input`. A press of a key already down is an auto-repeat: a keyboard
-/// repeats the key-down alone, and Windows expects that (repeated `WM_KEYDOWN`, one `WM_KEYUP`).
-/// `Database::apply` would send a release before it, so it is sent directly.
-fn input_events(input: &mut Database, operations: Vec<Operation>) -> Vec<FastPathInputEvent> {
-    let mut events = Vec::new();
-    for operation in operations {
-        match operation {
-            Operation::KeyPressed(scancode) if input.is_key_pressed(scancode) => {
-                events.push(key_event(scancode, KeyboardFlags::empty()));
-            }
-            operation => events.extend(input.apply([operation])),
-        }
-    }
-    events
-}
-
-fn key_event(scancode: Scancode, flags: KeyboardFlags) -> FastPathInputEvent {
-    let (extended, code) = scancode.as_u8();
-    let flags = if extended {
-        flags | KeyboardFlags::EXTENDED
-    } else {
-        flags
-    };
-    FastPathInputEvent::KeyboardEvent(flags, code)
-}
-
-/// Pause as MS-RDPBCGR prescribes: Ctrl (`0x1D`, with `EXTENDED1`) down, NumLock (`0x45`) down,
-/// Ctrl up, NumLock up. With Ctrl held, the key is Break (`E0 46`) instead. The sequence leaves
-/// nothing pressed, so it bypasses the input database.
-fn pause_events(input: &Database) -> Vec<FastPathInputEvent> {
-    let ctrl_held = [SCANCODE_LCTRL, SCANCODE_RCTRL]
-        .into_iter()
-        .any(|ctrl| input.is_key_pressed(ctrl));
-    if ctrl_held {
-        let brk = Scancode::from_u8(true, 0x46);
-        return vec![
-            key_event(brk, KeyboardFlags::empty()),
-            key_event(brk, KeyboardFlags::RELEASE),
-        ];
-    }
-    vec![
-        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1, 0x1D),
-        FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x45),
-        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1 | KeyboardFlags::RELEASE, 0x1D),
-        FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x45),
-    ]
-}
-
-/// `combo` as one batch: its keys pressed in order, then released in reverse.
-fn combo_operations(combo: KeyCombo) -> Vec<Operation> {
-    let keys: &[Scancode] = match combo {
-        KeyCombo::CtrlAltDel => &[SCANCODE_LCTRL, SCANCODE_LALT, SCANCODE_DELETE],
-        KeyCombo::Windows => &[SCANCODE_LWIN],
-        KeyCombo::AltTab => &[SCANCODE_LALT, SCANCODE_TAB],
-        KeyCombo::CtrlShiftEsc => &[SCANCODE_LCTRL, SCANCODE_LSHIFT, SCANCODE_ESC],
-        KeyCombo::PrintScreen => &[SCANCODE_PRINT_SCREEN],
-    };
-    let presses = keys.iter().map(|&key| Operation::KeyPressed(key));
-    let releases = keys.iter().rev().map(|&key| Operation::KeyReleased(key));
-    presses.chain(releases).collect()
-}
-
-/// Tidies a server-supplied reason: drops a leading "[category]" tag and capitalizes it.
+/// Tidies a server-supplied reason: drops a leading `[category]` tag and capitalizes it.
 fn capitalize(text: &str) -> String {
     let text = text.trim();
     let text = match text.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
@@ -1441,168 +868,15 @@ async fn notified(notify: &Option<Arc<tokio::sync::Notify>>) {
     }
 }
 
-/// Waits for the devices present to change; pends forever without a subscription. Drops the
-/// subscription once its channel closes.
-async fn devices_changed(subscription: &mut Option<async_channel::Receiver<()>>) {
-    let Some(receiver) = subscription else {
-        return std::future::pending().await;
-    };
-    if receiver.recv().await.is_err() {
-        *subscription = None;
-        return std::future::pending().await;
-    }
-    // Several changes arrive in a burst; one look covers them.
-    while receiver.try_recv().is_ok() {}
-}
-
-/// Whether a PDU belongs to the activation sequence: X.224 data on the I/O channel (or anything that
-/// is not channel data at all, which the sequence must see and reject).
-fn is_activation_pdu(action: Action, frame: &[u8], io_channel_id: u16) -> bool {
-    action == Action::X224
-        && ironrdp::pdu::mcs::decode_send_data_indication(frame)
-            .map_or(true, |data| data.channel_id == io_channel_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const KEY_A: Scancode = Scancode::from_u8(false, 0x1E);
-
-    fn links(offered: bool) -> CaptureLinks {
-        let (events, _) = async_channel::unbounded();
-        let (_, receiver) = super::super::uplink::Uplink::new();
-        let microphone = offered.then(|| Microphone::new(events));
-        // `new` asks PipeWire; the tests set the subscription themselves.
-        let mut links = CaptureLinks::new(receiver, microphone, None);
-        links.devices_changed = None;
-        links
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_missing_subscription_is_tried_again_until_it_works() {
-        let mut links = links(true);
-        let start = Instant::now();
-        links.subscribe(start, || None);
-        assert!(links.devices_changed.is_none());
-        assert_eq!(
-            links.resubscribe_deadline(),
-            Some(start + RESUBSCRIBE_AFTER)
-        );
-        // Called again too early or not, it only tries to get one while there is none.
-        let (tx, rx) = async_channel::bounded(1);
-        links.subscribe(start + RESUBSCRIBE_AFTER, || Some(rx));
-        assert!(links.devices_changed.is_some());
-        assert_eq!(links.resubscribe_deadline(), None);
-        // A subscription that exists is left alone.
-        links.subscribe(start, || unreachable!("already subscribed"));
-        drop(tx);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn nothing_is_subscribed_without_a_microphone_or_camera() {
-        let mut links = links(false);
-        links.subscribe(Instant::now(), || unreachable!("nothing is offered"));
-        assert_eq!(links.resubscribe_deadline(), None);
-    }
-
-    fn key(flags: KeyboardFlags, code: u8) -> FastPathInputEvent {
-        FastPathInputEvent::KeyboardEvent(flags, code)
-    }
-
-    #[test]
-    fn auto_repeat_sends_key_down_only() {
-        let mut input = Database::new();
-        let pressed = input_events(&mut input, vec![Operation::KeyPressed(KEY_A)]);
-        assert_eq!(pressed, [key(KeyboardFlags::empty(), 0x1E)]);
-        let repeated = input_events(&mut input, vec![Operation::KeyPressed(KEY_A)]);
-        assert_eq!(repeated, [key(KeyboardFlags::empty(), 0x1E)]);
-        let released = input_events(&mut input, vec![Operation::KeyReleased(KEY_A)]);
-        assert_eq!(released, [key(KeyboardFlags::RELEASE, 0x1E)]);
-    }
-
-    #[test]
-    fn repeat_of_an_extended_key_keeps_the_flag() {
-        let mut input = Database::new();
-        input_events(&mut input, vec![Operation::KeyPressed(SCANCODE_DELETE)]);
-        let repeated = input_events(&mut input, vec![Operation::KeyPressed(SCANCODE_DELETE)]);
-        assert_eq!(repeated, [key(KeyboardFlags::EXTENDED, 0x53)]);
-    }
-
-    #[test]
-    fn combos_press_in_order_and_release_in_reverse() {
-        let mut input = Database::new();
-        let events = input_events(&mut input, combo_operations(KeyCombo::CtrlShiftEsc));
-        assert_eq!(
-            events,
-            [
-                key(KeyboardFlags::empty(), 0x1D),
-                key(KeyboardFlags::empty(), 0x2A),
-                key(KeyboardFlags::empty(), 0x01),
-                key(KeyboardFlags::RELEASE, 0x01),
-                key(KeyboardFlags::RELEASE, 0x2A),
-                key(KeyboardFlags::RELEASE, 0x1D),
-            ]
-        );
-    }
-
-    #[test]
-    fn pause_sequence() {
-        let input = Database::new();
-        assert_eq!(
-            pause_events(&input),
-            [
-                key(KeyboardFlags::EXTENDED1, 0x1D),
-                key(KeyboardFlags::empty(), 0x45),
-                key(KeyboardFlags::EXTENDED1 | KeyboardFlags::RELEASE, 0x1D),
-                key(KeyboardFlags::RELEASE, 0x45),
-            ]
-        );
-    }
-
-    #[test]
-    fn ctrl_pause_is_break() {
-        let mut input = Database::new();
-        input_events(&mut input, vec![Operation::KeyPressed(SCANCODE_LCTRL)]);
-        assert_eq!(
-            pause_events(&input),
-            [
-                key(KeyboardFlags::EXTENDED, 0x46),
-                key(KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE, 0x46),
-            ]
-        );
-    }
-
-    #[test]
-    fn output_state_changes_only_when_supported_and_different() {
-        let mut output = OutputState::new(true, true);
-        assert_eq!(output.change(false), None, "starts visible and sending");
-        assert_eq!(output.change(true), Some(true));
-        output.suppressed_at = Some(Instant::now());
-        assert_eq!(output.change(true), None);
-        assert_eq!(output.change(false), Some(false));
-
-        assert_eq!(OutputState::new(false, false).change(true), None);
-    }
 
     #[test]
     fn only_addresses_of_this_computer_are_assigned() {
         assert!(address_is_assigned("127.0.0.1:3389".parse().unwrap()));
         // TEST-NET-3 (RFC 5737): never configured on a test machine.
         assert!(!address_is_assigned("203.0.113.7:50000".parse().unwrap()));
-    }
-
-    #[test]
-    fn graphics_after_the_grace_mean_suppress_output_was_ignored() {
-        let start = Instant::now();
-        let mut output = OutputState::new(true, true);
-        assert!(!output.ignored(start + SUPPRESS_GRACE), "not suppressed");
-        output.suppressed_at = Some(start);
-        assert!(
-            !output.ignored(start + Duration::from_millis(500)),
-            "still in flight"
-        );
-        assert!(output.ignored(start + SUPPRESS_GRACE));
     }
 
     #[test]

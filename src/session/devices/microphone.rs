@@ -20,13 +20,13 @@ use ironrdp::rdpsnd::pdu::{AudioFormat, WaveFormat};
 use ironrdp_rdpeai::client::{AudioPacketSink, RdpeaiCaptureHandler, RdpeaiClient};
 use ironrdp_rdpeai::pdu::{MAX_DATA_PACKET_SIZE, OpenReplyPdu, pcm_format};
 
-use super::devices::{
+use super::uplink::{Uplink, audio_packets};
+use super::{
     ActivityReporter, CaptureWish, Offloaded, Paced, Valve, ValveHandle, Worker, find_device,
     present_ids, shared_capture,
 };
-use super::uplink::{Uplink, audio_packets};
-use super::{DeviceChoice, DeviceKind, SessionEvent};
 use crate::capture::{CaptureStream, Device};
+use crate::session::{DeviceChoice, DeviceKind, SessionEvent};
 
 /// The sample rates and channel counts offered, preferred first.
 const OFFERED_RATES: [(u16, u32); 8] = [
@@ -47,7 +47,7 @@ const SUBTYPE_PCM: [u8; 16] = [
 
 /// The shared state of the microphone. Cheap to clone.
 #[derive(Clone)]
-pub(super) struct Microphone {
+pub(in crate::session) struct Microphone {
     inner: Arc<Inner>,
 }
 
@@ -124,7 +124,7 @@ enum Chosen {
 }
 
 impl Microphone {
-    pub(super) fn new(events: async_channel::Sender<SessionEvent>) -> Self {
+    pub(in crate::session) fn new(events: async_channel::Sender<SessionEvent>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
@@ -141,7 +141,7 @@ impl Microphone {
         }
     }
 
-    pub(super) fn listener(&self, uplink: Uplink) -> AudioInputListener {
+    pub(in crate::session) fn listener(&self, uplink: Uplink) -> AudioInputListener {
         AudioInputListener {
             microphone: self.clone(),
             uplink,
@@ -171,7 +171,7 @@ impl Microphone {
 
     /// Makes the microphone what the user last asked for, and looks again at which devices are
     /// present. Opening the device happens in the background.
-    pub(super) fn apply(&self, wish: &CaptureWish) {
+    pub(in crate::session) fn apply(&self, wish: &CaptureWish) {
         self.with_state(|state| {
             if state.wish != *wish {
                 tracing::info!(
@@ -187,7 +187,7 @@ impl Microphone {
     }
 
     /// The connection ended: nothing is open any more.
-    pub(super) fn release(&self) {
+    pub(in crate::session) fn release(&self) {
         self.with_state(|state| state.open = None);
     }
 
@@ -598,7 +598,7 @@ fn choose_formats(server_formats: &[AudioFormat]) -> Vec<AudioFormat> {
 // ---- the channel -----------------------------------------------------------------------------
 
 /// Registers `AUDIO_INPUT`; creates a fresh client each time the server opens the channel.
-pub(super) struct AudioInputListener {
+pub(in crate::session) struct AudioInputListener {
     microphone: Microphone,
     uplink: Uplink,
 }

@@ -26,13 +26,13 @@ use ironrdp_rdpecam::{
 };
 use tokio::sync::Notify;
 
-use super::devices::{
+use super::uplink::Uplink;
+use super::{
     ActivityReporter, CaptureWish, Offloaded, Paced, Valve, ValveHandle, Worker, find_device,
     shared_capture,
 };
-use super::uplink::Uplink;
-use super::{DeviceKind, SessionEvent};
 use crate::capture::{CameraFormat, CameraSink, CaptureStream, Device, PixelFormat};
+use crate::session::{DeviceKind, SessionEvent};
 
 /// The only stream a camera has.
 const STREAM_INDEX: u8 = 0;
@@ -51,7 +51,7 @@ const DEFAULT_MIN_FPS: u32 = 15;
 
 /// The shared state of the camera. Cheap to clone.
 #[derive(Clone)]
-pub(super) struct Camera {
+pub(in crate::session) struct Camera {
     inner: Arc<Inner>,
 }
 
@@ -89,7 +89,7 @@ struct Status {
 }
 
 impl Camera {
-    pub(super) fn new(events: async_channel::Sender<SessionEvent>) -> Self {
+    pub(in crate::session) fn new(events: async_channel::Sender<SessionEvent>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 reporter: ActivityReporter::new(DeviceKind::Camera, events),
@@ -105,7 +105,7 @@ impl Camera {
         }
     }
 
-    pub(super) fn link(&self, uplink: &Uplink) -> CameraLink {
+    pub(in crate::session) fn link(&self, uplink: &Uplink) -> CameraLink {
         CameraLink {
             camera: self.clone(),
             session: CameraRedirectionSession::new(),
@@ -285,7 +285,7 @@ struct Current {
 }
 
 /// The camera's part of one connection.
-pub(super) struct CameraLink {
+pub(in crate::session) struct CameraLink {
     camera: Camera,
     session: CameraRedirectionSession,
     /// The cameras a (re)opened enumeration channel advertises. Only the session thread changes it,
@@ -300,17 +300,17 @@ pub(super) struct CameraLink {
 
 impl CameraLink {
     /// Woken whenever reading a camera's formats ended; the loop then calls [`Self::reconcile`].
-    pub(super) fn formats_read(&self) -> Arc<Notify> {
+    pub(in crate::session) fn formats_read(&self) -> Arc<Notify> {
         Arc::clone(&self.camera.inner.formats_read)
     }
 
     /// When the session loop should call [`Self::reconcile`] to read the camera's formats again.
-    pub(super) fn formats_retry(&self) -> Option<Instant> {
+    pub(in crate::session) fn formats_retry(&self) -> Option<Instant> {
         self.formats_retry
     }
 
     /// Registers the enumeration channel, which lists the cameras that are on when it opens.
-    pub(super) fn register(&self, drdynvc: DrdynvcClient) -> DrdynvcClient {
+    pub(in crate::session) fn register(&self, drdynvc: DrdynvcClient) -> DrdynvcClient {
         let session = self.session.clone();
         let devices = Arc::clone(&self.devices);
         drdynvc.with_dynamic_channel_factory(ENUMERATION_CHANNEL_NAME, move || {
@@ -330,7 +330,7 @@ impl CameraLink {
     /// Makes the advertised camera what the user last asked for: the device the choice designates
     /// is advertised whether the camera is on or not. Returns what to send on the enumeration
     /// channel.
-    pub(super) fn reconcile(
+    pub(in crate::session) fn reconcile(
         &mut self,
         wish: &CaptureWish,
         stage: &mut ActiveStage,
@@ -392,7 +392,7 @@ impl CameraLink {
     }
 
     /// The connection ended: close the local camera.
-    pub(super) fn release(&mut self) {
+    pub(in crate::session) fn release(&mut self) {
         if let Some(current) = self.current.take() {
             current.gate.shutdown();
         }

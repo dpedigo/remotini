@@ -292,14 +292,14 @@ impl SharedFrame {
     }
 
     /// The current frame size, `(0, 0)` while nothing has been published yet.
-    pub(super) fn size(&self) -> (u32, u32) {
+    pub(in crate::session) fn size(&self) -> (u32, u32) {
         let state = self.state.locked();
         (state.width, state.height)
     }
 
     /// Reallocates the frame to match `image` and bumps the generation (the UI sees `Full` damage).
     /// Returns true if the caller must send `FrameReady`.
-    pub(super) fn replace(&self, image: &DecodedImage) -> bool {
+    pub(in crate::session) fn replace(&self, image: &DecodedImage) -> bool {
         self.replace_pixels(
             u32::from(image.width()),
             u32::from(image.height()),
@@ -321,7 +321,7 @@ impl SharedFrame {
 
     /// Copies every rectangle from `image` into the frame under one lock and records the damage.
     /// Returns true if the caller must send `FrameReady`.
-    pub(super) fn update(&self, image: &DecodedImage, rects: &[Rect]) -> bool {
+    pub(in crate::session) fn update(&self, image: &DecodedImage, rects: &[Rect]) -> bool {
         let size = (u32::from(image.width()), u32::from(image.height()));
         self.update_pixels(image.data(), image.stride(), size, rects)
     }
@@ -371,7 +371,7 @@ impl SharedFrame {
 }
 
 /// Converts the protocol's inclusive rectangle to an exclusive-bounds [`Rect`].
-pub(super) fn rect_from_inclusive(r: &InclusiveRectangle) -> Rect {
+pub(in crate::session) fn rect_from_inclusive(r: &InclusiveRectangle) -> Rect {
     Rect {
         x: u32::from(r.left),
         y: u32::from(r.top),

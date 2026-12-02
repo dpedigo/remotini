@@ -139,17 +139,17 @@ enum Refused {
 
 /// The sending side, for one connection. Cheap to clone; usable from any thread.
 #[derive(Clone)]
-pub(super) struct Uplink {
+pub(in crate::session) struct Uplink {
     shared: Arc<Shared>,
 }
 
 /// The receiving side, owned by the session loop.
-pub(super) struct UplinkReceiver {
+pub(in crate::session) struct UplinkReceiver {
     shared: Arc<Shared>,
 }
 
 impl Uplink {
-    pub(super) fn new() -> (Self, UplinkReceiver) {
+    pub(in crate::session) fn new() -> (Self, UplinkReceiver) {
         let shared = Arc::new(Shared::default());
         (
             Self {
@@ -194,7 +194,7 @@ impl Uplink {
 
 impl UplinkReceiver {
     /// The next queued messages, in the order they were queued. Waits while there are none.
-    pub(super) async fn recv(&mut self) -> Vec<SvcMessage> {
+    pub(in crate::session) async fn recv(&mut self) -> Vec<SvcMessage> {
         loop {
             // Asked for before looking, so a push in between is not missed.
             let notified = self.shared.ready.notified();
