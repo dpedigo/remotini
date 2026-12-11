@@ -113,11 +113,17 @@ fn new_decoder(library: &str) -> Result<(Decoder, String), String> {
 
 impl H264Decoder for SystemOpenH264 {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
-        // The pipeline uses `decode_yuv420`; this serves any caller that wants RGBA directly.
+        // The pipeline uses `decode_yuv420_into`; this serves any caller that wants RGBA directly.
         Ok(self.decode_yuv420(data)?.to_rgba())
     }
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let mut picture = Yuv420Frame::default();
+        self.decode_yuv420_into(data, &mut picture)?;
+        Ok(picture)
+    }
+
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
         #[cfg(debug_assertions)]
         if failure_injected() {
             return Err(DecoderError::msg("injected H.264 decoder failure"));
@@ -145,13 +151,14 @@ impl H264Decoder for SystemOpenH264 {
                 "OpenH264 chroma planes have different strides",
             ));
         }
-        Yuv420Frame::new(
+        // The pipeline passes the same picture every time: a same-sized picture allocates nothing.
+        out.refill(
             width,
             height,
-            picture.y().to_vec(),
+            picture.y(),
             y_stride,
-            picture.u().to_vec(),
-            picture.v().to_vec(),
+            picture.u(),
+            picture.v(),
             u_stride,
         )
     }

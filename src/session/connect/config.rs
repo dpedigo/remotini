@@ -129,6 +129,8 @@ pub(super) fn build_config(
             lossy_compression: true,
             color_depth: 32,
             codecs,
+            // Off: classic graphics gets bitmaps.
+            drawing_orders: false,
         });
 
     ironrdp::connector::Config {

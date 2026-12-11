@@ -9,7 +9,7 @@ repository = "https://github.com/dpedigo/remotini"
 publish = false
 
 [dependencies]
-ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", features = [
+ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243", features = [
     "connector",
     "session",
     "graphics",
@@ -22,20 +22,20 @@ ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", fe
     "rdpdr",
     "rdpsnd",
 ] }
-ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
 # Without the default Opus and AAC codecs: Windows servers do not offer Opus.
-ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
-ironrdp-rdpsnd-native = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", default-features = false }
-ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
-ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea", features = ["rustls"] }
-ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
+ironrdp-rdpsnd-native = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243", default-features = false }
+ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243", features = ["rustls"] }
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
 # libloading: use the system OpenH264, not Cisco's downloaded binary (see session/graphics/h264.rs).
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }
-ironrdp-rdpfile = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
-ironrdp-propertyset = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
-ironrdp-rdpeai = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
-ironrdp-rdpecam = { git = "https://github.com/Devolutions/IronRDP", rev = "8fa6bdea" }
+ironrdp-rdpfile = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
+ironrdp-propertyset = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
+ironrdp-rdpeai = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
+ironrdp-rdpecam = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
 # Encodes the black frame for a camera that is off.
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 # Local microphones and cameras. Builds against the system libpipewire (pipewire-devel).
