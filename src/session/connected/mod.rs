@@ -322,7 +322,7 @@ impl<'a> Session<'a> {
                 .then(|| self.idle.deadline())
                 .flatten();
             let resubscribe_at = self.capture.resubscribe_deadline();
-            let formats_retry_at = self.capture.formats_retry_deadline();
+            let recheck_at = self.capture.recheck_deadline();
             let step = tokio::select! {
                 pdu = reader.read_pdu() => Step::Pdu(pdu),
                 command = commands.recv(), if commands_open => Step::Command(command),
@@ -332,10 +332,10 @@ impl<'a> Session<'a> {
                 () = sleep_until(nudge_at) => Step::IdleNudge,
                 messages = self.capture.uplink.recv() => Step::Uplink(messages),
                 () = devices_changed(&mut self.capture.devices_changed) => Step::DevicesChanged,
-                () = notified(&self.capture.formats_read) => Step::DevicesChanged,
+                () = notified(&self.capture.recheck) => Step::DevicesChanged,
                 () = notified(&self.drive_completions) => Step::DrivesAnswered,
                 () = sleep_until(resubscribe_at) => Step::DevicesChanged,
-                () = sleep_until(formats_retry_at) => Step::DevicesChanged,
+                () = sleep_until(recheck_at) => Step::DevicesChanged,
                 () = sleep_until(closing_at) => {
                     tracing::info!("server did not acknowledge the disconnect in time; closing");
                     return Ok(CLOSED_REASON.to_owned());

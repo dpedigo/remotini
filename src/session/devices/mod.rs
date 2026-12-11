@@ -52,6 +52,13 @@ fn present_ids(kind: DeviceKind) -> Vec<String> {
     ids
 }
 
+/// Whether a device of `kind` with `id` is present now.
+fn is_present(kind: DeviceKind, id: &str) -> bool {
+    Capture::shared().is_some_and(|capture| {
+        capture.with_devices(|list| list.devices(kind).iter().any(|device| device.id == id))
+    })
+}
+
 /// The app's PipeWire connection, or what to tell the user about why there is none.
 fn shared_capture() -> Result<Capture, String> {
     Capture::shared().ok_or_else(|| "PipeWire is not available".to_owned())
@@ -72,6 +79,27 @@ fn missing_message(
             )
         }
     }
+}
+
+// ---- streams that stop -----------------------------------------------------------------------
+
+/// How long after a stream stopped by itself the device is opened again.
+const REOPEN_DELAY: Duration = Duration::from_secs(2);
+/// A stream that stops sooner than this after it opened is not opened again by itself: the device
+/// would likely fail again at once. Turning the device off and on, or Windows opening it again,
+/// still tries again; for the microphone, so does a change of the devices present.
+const REOPEN_MIN_RUN: Duration = Duration::from_secs(10);
+
+/// When to open a stream again that stopped by itself at `now` after running for `ran`: after
+/// [`REOPEN_DELAY`], unless it ran less than [`REOPEN_MIN_RUN`]. The session loop sleeps until then
+/// and reconciles the devices.
+fn reopen_at(ran: Duration, now: Instant) -> Option<Instant> {
+    (ran >= REOPEN_MIN_RUN).then(|| now + REOPEN_DELAY)
+}
+
+/// What to tell the user about `device`'s stream that stopped by itself.
+fn stopped_message(device: &Device, reason: &str) -> String {
+    format!("{} stopped: {reason}", device.name)
 }
 
 // ---- threads ---------------------------------------------------------------------------------

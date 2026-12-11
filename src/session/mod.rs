@@ -415,7 +415,7 @@ pub struct CaptureActivity {
     pub requested: bool,
     /// The local device is open and its data goes to the remote computer.
     pub live: bool,
-    /// Why the device is on and requested but not live (missing device, open failure).
+    /// Why the device is on but not live (missing device, open failure, stream that stopped).
     pub problem: Option<String>,
 }
 
@@ -484,14 +484,19 @@ fn run_thread(
         } else {
             (None, None)
         };
+        // Wakes the session loop to look at the microphone and camera again.
+        let recheck = Arc::new(tokio::sync::Notify::new());
         let channels = connect::Channels {
             clipboard: clipboard.as_ref(),
             audio: params.audio.then(audio::SharedPlayback::new),
             microphone: params
                 .microphone
                 .is_some()
-                .then(|| Microphone::new(events.clone())),
-            camera: params.camera.is_some().then(|| Camera::new(events.clone())),
+                .then(|| Microphone::new(events.clone(), Arc::clone(&recheck))),
+            camera: params
+                .camera
+                .is_some()
+                .then(|| Camera::new(events.clone(), Arc::clone(&recheck))),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

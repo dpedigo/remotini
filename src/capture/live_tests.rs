@@ -96,6 +96,7 @@ fn run_camera(format: CameraFormat) -> (usize, Vec<u8>, usize) {
                         length.store(frame.len(), Ordering::SeqCst);
                     }),
                 },
+                Box::new(|reason| panic!("the camera stopped: {reason}")),
             )
             .expect("open camera")
     };
@@ -158,6 +159,7 @@ fn microphone_default() {
                 Box::new(move |chunk| {
                     bytes.fetch_add(chunk.len(), Ordering::SeqCst);
                 }),
+                Box::new(|reason| panic!("the microphone stopped: {reason}")),
             )
             .expect("open microphone")
     };
@@ -174,7 +176,7 @@ fn missing_devices_are_errors() {
     let capture = capture();
     assert!(
         capture
-            .open_microphone(Some("nope"), 48000, 2, Box::new(|_| {}))
+            .open_microphone(Some("nope"), 48000, 2, Box::new(|_| {}), Box::new(|_| {}))
             .is_err()
     );
     assert!(capture.camera_formats("nope").is_err());
@@ -186,7 +188,8 @@ fn missing_devices_are_errors() {
                 CameraSink {
                     wanted: Box::new(|| true),
                     deliver: Box::new(|_| {}),
-                }
+                },
+                Box::new(|_| {}),
             )
             .is_err()
     );
@@ -214,4 +217,147 @@ fn shared_does_not_block_and_names_are_remembered() {
         capture.device_name(DeviceKind::Camera, &camera.id),
         Some(camera.name.clone())
     );
+}
+
+/// A virtual microphone (`pactl`, so PipeWire's PulseAudio server), removed when dropped.
+struct VirtualMicrophone {
+    module: Option<String>,
+}
+
+impl VirtualMicrophone {
+    const NAME: &str = "remotini-live-test-mic";
+
+    fn new(capture: &Capture) -> Self {
+        let output = std::process::Command::new("pactl")
+            .args([
+                "load-module",
+                "module-null-sink",
+                "media.class=Audio/Source/Virtual",
+                &format!("sink_name={}", Self::NAME),
+            ])
+            .output()
+            .expect("pactl");
+        assert!(output.status.success(), "pactl load-module failed");
+        let microphone = Self {
+            module: Some(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
+        };
+        wait_for(|| {
+            capture.with_devices(|list| list.microphones.iter().any(|d| d.id == Self::NAME))
+        });
+        microphone
+    }
+
+    fn remove(&mut self) {
+        if let Some(module) = self.module.take() {
+            let _ = std::process::Command::new("pactl")
+                .args(["unload-module", &module])
+                .status();
+        }
+    }
+}
+
+impl Drop for VirtualMicrophone {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn wait_for(mut condition: impl FnMut() -> bool) {
+    for _ in 0..60 {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out");
+}
+
+/// Opens the virtual microphone, counting its bytes and recording why it ended.
+fn open_virtual(
+    capture: &Capture,
+) -> (
+    super::CaptureStream,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Option<String>>>,
+) {
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let ended = Arc::new(Mutex::new(None));
+    let stream = {
+        let (bytes, ended) = (bytes.clone(), ended.clone());
+        capture
+            .open_microphone(
+                Some(VirtualMicrophone::NAME),
+                48000,
+                2,
+                Box::new(move |chunk| {
+                    bytes.fetch_add(chunk.len(), Ordering::SeqCst);
+                }),
+                Box::new(move |reason| *ended.lock().unwrap() = Some(reason)),
+            )
+            .expect("open microphone")
+    };
+    (stream, bytes, ended)
+}
+
+#[test]
+#[ignore = "needs PipeWire with pactl"]
+fn a_removed_microphone_ends_its_stream() {
+    let capture = capture();
+    let mut microphone = VirtualMicrophone::new(&capture);
+    let (_stream, bytes, ended) = open_virtual(&capture);
+    wait_for(|| bytes.load(Ordering::SeqCst) > 0);
+    microphone.remove();
+    wait_for(|| ended.lock().unwrap().is_some());
+    // Not moved to another microphone: nothing arrives any more.
+    let after = bytes.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(bytes.load(Ordering::SeqCst), after);
+}
+
+#[test]
+#[ignore = "needs PipeWire with pactl, pw-dump, jq and pw-cli"]
+fn a_destroyed_stream_ends_without_ending_the_thread() {
+    let capture = capture();
+    let _microphone = VirtualMicrophone::new(&capture);
+    let (stream, bytes, ended) = open_virtual(&capture);
+    wait_for(|| bytes.load(Ordering::SeqCst) > 0);
+    // Destroy the stream's node from outside, as a PipeWire failure would. Found by its target:
+    // every Remotini microphone stream has the same node name, also a real session's.
+    let query = format!(
+        r#"pw-dump | jq -r '.[] | select(.type == "PipeWire:Interface:Node" and .info.props["target.object"] == "{}") | .id'"#,
+        VirtualMicrophone::NAME
+    );
+    let output = std::process::Command::new("sh")
+        .args(["-c", &query])
+        .output()
+        .expect("pw-dump");
+    let node = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert!(
+        !node.is_empty() && !node.contains('\n'),
+        "one test stream, not {node:?}"
+    );
+    let status = std::process::Command::new("pw-cli")
+        .args(["destroy", &node])
+        .status()
+        .expect("pw-cli");
+    assert!(status.success());
+    wait_for(|| ended.lock().unwrap().is_some());
+    drop(stream);
+    // The PipeWire thread is still there: a new stream opens on it.
+    assert!(capture.inner.alive.load(Ordering::SeqCst));
+    let (again, bytes, _) = open_virtual(&capture);
+    wait_for(|| bytes.load(Ordering::SeqCst) > 0);
+    drop(again);
+}
+
+#[test]
+#[ignore = "needs PipeWire with pactl"]
+fn a_closed_stream_does_not_report_an_end() {
+    let capture = capture();
+    let _microphone = VirtualMicrophone::new(&capture);
+    let (stream, bytes, ended) = open_virtual(&capture);
+    wait_for(|| bytes.load(Ordering::SeqCst) > 0);
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(ended.lock().unwrap().is_none());
 }

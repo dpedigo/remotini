@@ -75,7 +75,7 @@ pub enum Mark {
     Waiting,
     /// On and sending: red.
     Live,
-    /// On and wanted, but not sending: amber.
+    /// On, but the device can't be used (missing, failed to open, stopped): amber.
     Problem,
 }
 
@@ -112,7 +112,8 @@ impl Look {
 pub fn look(kind: DeviceKind, state: &CaptureState) -> Look {
     let title = kind.title();
     let activity = &state.activity;
-    let problem = state.on && activity.requested && !activity.live && activity.problem.is_some();
+    // Also while no remote app asks for it: a missing camera isn't offered, so it is never asked for.
+    let problem = state.on && !activity.live && activity.problem.is_some();
     let (mark, tooltip) = if state.is_live() {
         (
             Mark::Live,
@@ -436,14 +437,20 @@ mod tests {
     }
 
     #[test]
-    fn a_problem_shows_only_while_wanted() {
+    fn a_problem_shows_while_on() {
         let broken = CaptureState {
             on: true,
             ..with_activity(state(), true, false, Some("device missing"))
         };
         let look_on = look(DeviceKind::Camera, &broken);
         assert!(look_on.mark == Mark::Problem && look_on.tooltip.contains("device missing"));
-        let idle = with_activity(broken, false, false, Some("device missing"));
-        assert_eq!(look(DeviceKind::Camera, &idle).mark, Mark::Waiting);
+        // A missing camera is not offered to the remote computer, so nothing asks for it.
+        let unasked = with_activity(broken.clone(), false, false, Some("device missing"));
+        assert_eq!(look(DeviceKind::Camera, &unasked).mark, Mark::Problem);
+        let off = CaptureState {
+            on: false,
+            ..unasked
+        };
+        assert_eq!(look(DeviceKind::Camera, &off).mark, Mark::Off);
     }
 }

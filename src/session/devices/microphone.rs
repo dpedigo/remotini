@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::sync::LockExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp::dvc::{DvcChannelListener, DvcClientProcessor};
 use ironrdp::pdu::PduResult;
@@ -23,10 +23,11 @@ use ironrdp_rdpeai::pdu::{MAX_DATA_PACKET_SIZE, OpenReplyPdu, pcm_format};
 use super::uplink::{Uplink, audio_packets};
 use super::{
     ActivityReporter, CaptureWish, Offloaded, Paced, Valve, ValveHandle, Worker, find_device,
-    present_ids, shared_capture,
+    present_ids, reopen_at, shared_capture, stopped_message,
 };
-use crate::capture::{CaptureStream, Device};
+use crate::capture::{CaptureStream, Device, EndSink};
 use crate::session::{DeviceChoice, DeviceKind, SessionEvent};
+use tokio::sync::Notify;
 
 /// The sample rates and channel counts offered, preferred first.
 const OFFERED_RATES: [(u16, u32); 8] = [
@@ -57,6 +58,8 @@ struct Inner {
     /// Opens and closes the local microphone, which can take seconds and must not hold up the
     /// session loop. Results come back through [`Microphone::opened`].
     worker: Worker,
+    /// Wakes the session loop when a stopped stream is to be opened again. Shared with the camera.
+    recheck: Arc<Notify>,
 }
 
 struct State {
@@ -68,8 +71,9 @@ struct State {
     choices: u64,
     /// Why the wanted microphone is not there.
     missing: Option<String>,
-    /// The device that could not be opened. Only holds while it is still the wanted one and the
-    /// devices present are the same; any other change tries again.
+    /// The device that could not be opened, or whose stream stopped. Only holds while it is still
+    /// the wanted one, the devices present are the same and Windows keeps the same capture open;
+    /// any other change tries again.
     open_failed: Option<OpenFailed>,
 }
 
@@ -78,12 +82,16 @@ struct OpenFailed {
     message: String,
     /// The microphones present when it failed, sorted.
     present: Vec<String>,
+    /// When to try again anyway: set for a stream that stopped after running a while.
+    reopen_at: Option<Instant>,
 }
 
 impl OpenFailed {
-    /// Whether the failure still counts for `wanted`, with `present` microphones around.
-    fn holds(&self, wanted: Option<&str>, present: &[String]) -> bool {
-        wanted == Some(self.id.as_str()) && self.present == present
+    /// Whether the failure still counts at `now` for `wanted`, with `present` microphones around.
+    fn holds(&self, wanted: Option<&str>, present: &[String], now: Instant) -> bool {
+        wanted == Some(self.id.as_str())
+            && self.present == present
+            && self.reopen_at.is_none_or(|at| now < at)
     }
 }
 
@@ -98,8 +106,8 @@ struct Open {
     choice: u64,
     /// Silent packets, while the real microphone isn't delivering.
     silence: Option<Paced>,
-    /// The real microphone, once it is open.
-    stream: Option<Offloaded<CaptureStream>>,
+    /// The real microphone once it is open, and when it opened.
+    stream: Option<(Instant, Offloaded<CaptureStream>)>,
     /// Lets the real microphone's audio through; closed as soon as the stream is let go, while
     /// the worker is still closing it.
     valve: Option<Valve>,
@@ -113,6 +121,20 @@ impl Open {
         self.stream = None;
         self.silence = None;
     }
+
+    /// Sends silent packets until the real microphone delivers.
+    fn start_silence(&mut self) {
+        let mut pipeline = self.pipeline.inner.locked();
+        pipeline.buffer.clear();
+        let interval = packet_interval(pipeline.packet_size, self.rate, self.channels);
+        let packet = vec![0u8; pipeline.packet_size];
+        drop(pipeline);
+        let feed = Arc::clone(&self.pipeline);
+        self.silence = Some(Paced::start("rdp-silence", interval, move || {
+            feed.push(&packet);
+            true
+        }));
+    }
 }
 
 /// Where the packets of an open capture should come from.
@@ -124,7 +146,10 @@ enum Chosen {
 }
 
 impl Microphone {
-    pub(in crate::session) fn new(events: async_channel::Sender<SessionEvent>) -> Self {
+    pub(in crate::session) fn new(
+        events: async_channel::Sender<SessionEvent>,
+        recheck: Arc<Notify>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
@@ -137,6 +162,7 @@ impl Microphone {
                 }),
                 reporter: ActivityReporter::new(DeviceKind::Microphone, events),
                 worker: Worker::new("microphone-control"),
+                recheck,
             }),
         }
     }
@@ -210,8 +236,9 @@ impl Microphone {
         let id = self.with_state(|state| {
             state.next_id += 1;
             let id = state.next_id;
-            // A second open replaces the first.
+            // A second open replaces the first. A device that failed is tried again.
             state.open = None;
+            state.open_failed = None;
             state.open = Some(Open {
                 id,
                 pipeline,
@@ -310,11 +337,13 @@ impl Microphone {
             .as_ref()
             .and_then(|found| found.as_ref().err().cloned());
         let wanted: Option<Device> = probe.and_then(Result::ok);
-        // A failed open is not tried again until the device, the wish or the devices present change.
+        // A failed device is not tried again until the device, the wish or the devices present
+        // change (or Windows opens a new capture, see `open`).
         let mut retry = false;
         if let Some(failed) = &state.open_failed {
             let wanted_id = wanted.as_ref().map(|device| device.id.as_str());
-            if !failed.holds(wanted_id, &present_ids(DeviceKind::Microphone)) {
+            let present = present_ids(DeviceKind::Microphone);
+            if !failed.holds(wanted_id, &present, Instant::now()) {
                 retry = wanted_id == Some(failed.id.as_str());
                 state.open_failed = None;
             }
@@ -337,19 +366,7 @@ impl Microphone {
         state.choices += 1;
         open.choice = state.choices;
         open.chosen = Some(choice);
-        {
-            let mut pipeline = open.pipeline.inner.locked();
-            pipeline.buffer.clear();
-            let interval = packet_interval(pipeline.packet_size, open.rate, open.channels);
-            let packet_size = pipeline.packet_size;
-            drop(pipeline);
-            let feed = Arc::clone(&open.pipeline);
-            let packet = vec![0u8; packet_size];
-            open.silence = Some(Paced::start("rdp-silence", interval, move || {
-                feed.push(&packet);
-                true
-            }));
-        }
+        open.start_silence();
         let Some(device) = wanted else {
             tracing::info!(
                 problem = state.missing.as_deref(),
@@ -367,7 +384,24 @@ impl Microphone {
         let gate = valve.handle();
         open.valve = Some(valve);
         self.inner.worker.run(move || {
-            let opened = open_device(&device, target.as_deref(), rate, channels, pipeline, gate);
+            // Weak, like the camera's: the stream holds the callback, the microphone the stream.
+            let ended: EndSink = {
+                let (inner, device) = (Arc::downgrade(&microphone.inner), device.clone());
+                Box::new(move |reason| {
+                    if let Some(inner) = inner.upgrade() {
+                        Microphone { inner }.ended(id, choice, &device, &reason);
+                    }
+                })
+            };
+            let opened = open_device(
+                &device,
+                target.as_deref(),
+                rate,
+                channels,
+                pipeline,
+                gate,
+                ended,
+            );
             microphone.opened(id, choice, &device, opened);
         });
     }
@@ -393,7 +427,8 @@ impl Microphone {
                 (Some(open), Ok(stream)) => {
                     open.silence = None;
                     open.pipeline.inner.locked().buffer.clear();
-                    open.stream = Some(Offloaded::new(stream, &self.inner.worker));
+                    open.stream =
+                        Some((Instant::now(), Offloaded::new(stream, &self.inner.worker)));
                     *open_failed = None;
                     tracing::info!(device = %device.id, "sending the microphone");
                 }
@@ -405,6 +440,7 @@ impl Microphone {
                         id: device.id.clone(),
                         message,
                         present: present_ids(DeviceKind::Microphone),
+                        reopen_at: None,
                     });
                 }
                 (None, Ok(stream)) => unwanted = Some(stream),
@@ -412,6 +448,61 @@ impl Microphone {
             }
         });
         drop(unwanted);
+    }
+
+    /// The microphone chosen as `choice` of the capture `open_id` stopped by itself (called on the
+    /// PipeWire thread). Silence takes over, as after a failed open, and the session loop opens the
+    /// microphone again at `reopen_at` if it had been running for a while.
+    fn ended(&self, open_id: u64, choice: u64, device: &Device, reason: &str) {
+        let present = present_ids(DeviceKind::Microphone);
+        let reopens = self.with_state(|state| {
+            let State {
+                open,
+                open_failed,
+                choices,
+                ..
+            } = state;
+            let Some(open) = open
+                .as_mut()
+                .filter(|open| open.id == open_id && open.choice == choice)
+            else {
+                return false;
+            };
+            // Before `opened` took the stream, it ran for no time.
+            let ran = open
+                .stream
+                .as_ref()
+                .map_or(Duration::ZERO, |(opened_at, _)| opened_at.elapsed());
+            open.stop_sources();
+            open.start_silence();
+            // A new number makes `opened` close a stream it is still about to take. The device
+            // stays chosen, so nothing opens it again until something changes or `reopen_at`.
+            *choices += 1;
+            open.choice = *choices;
+            let message = stopped_message(device, reason);
+            tracing::info!(problem = %message, "sending silence instead of a microphone");
+            let reopen_at = reopen_at(ran, Instant::now());
+            *open_failed = Some(OpenFailed {
+                id: device.id.clone(),
+                message,
+                present,
+                reopen_at,
+            });
+            reopen_at.is_some()
+        });
+        if reopens {
+            self.inner.recheck.notify_one();
+        }
+    }
+
+    /// Wakes the session loop when [`Self::reopen_at`] changed.
+    pub(in crate::session) fn recheck(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.recheck)
+    }
+
+    /// When the session loop should apply the wish again to open a stopped microphone again.
+    pub(in crate::session) fn reopen_at(&self) -> Option<Instant> {
+        self.inner.state.locked().open_failed.as_ref()?.reopen_at
     }
 }
 
@@ -424,6 +515,7 @@ fn open_device(
     channels: u16,
     pipeline: Arc<Pipeline>,
     gate: ValveHandle,
+    ended: EndSink,
 ) -> Result<CaptureStream, String> {
     let capture = shared_capture()?;
     capture
@@ -436,6 +528,7 @@ fn open_device(
                     pipeline.push(data);
                 }
             }),
+            ended,
         )
         .map_err(|error| {
             tracing::warn!(device = %device.id, error = %format!("{error:#}"), "could not open the microphone");
@@ -836,14 +929,28 @@ mod tests {
             id: "mic.a".into(),
             message: "busy".into(),
             present: vec!["mic.a".into(), "mic.b".into()],
+            reopen_at: None,
         };
         let present = ["mic.a".to_owned(), "mic.b".to_owned()];
-        assert!(failed.holds(Some("mic.a"), &present));
-        assert!(!failed.holds(Some("mic.b"), &present), "another device");
-        assert!(!failed.holds(None, &present), "turned off or gone");
+        let now = Instant::now();
+        assert!(failed.holds(Some("mic.a"), &present, now));
         assert!(
-            !failed.holds(Some("mic.a"), &present[..1]),
+            !failed.holds(Some("mic.b"), &present, now),
+            "another device"
+        );
+        assert!(!failed.holds(None, &present, now), "turned off or gone");
+        assert!(
+            !failed.holds(Some("mic.a"), &present[..1], now),
             "a device was unplugged"
+        );
+        let stopped = OpenFailed {
+            reopen_at: Some(now + Duration::from_secs(2)),
+            ..failed
+        };
+        assert!(stopped.holds(Some("mic.a"), &present, now));
+        assert!(
+            !stopped.holds(Some("mic.a"), &present, now + Duration::from_secs(2)),
+            "time to open it again"
         );
     }
 

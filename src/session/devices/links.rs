@@ -23,8 +23,10 @@ pub(in crate::session) struct Links {
     pub(in crate::session) camera: Option<CameraLink>,
     /// Changes of the devices present, while a microphone or camera is offered and PipeWire works.
     pub(in crate::session) devices_changed: Option<async_channel::Receiver<()>>,
-    /// Woken when the camera's formats were read, so it can be advertised.
-    pub(in crate::session) formats_read: Option<Arc<tokio::sync::Notify>>,
+    /// Woken when the devices should be looked at again: a camera's formats were read, Windows
+    /// stopped the camera, or a stopped stream is to be opened again (see
+    /// [`Self::recheck_deadline`]).
+    pub(in crate::session) recheck: Option<Arc<tokio::sync::Notify>>,
     /// When to try subscribing to device changes again, while that failed (PipeWire not running).
     resubscribe_at: Instant,
 }
@@ -55,13 +57,17 @@ impl Links {
         microphone: Option<Microphone>,
         camera: Option<CameraLink>,
     ) -> Self {
-        let formats_read = camera.as_ref().map(CameraLink::formats_read);
+        // Both devices share one.
+        let recheck = camera
+            .as_ref()
+            .map(CameraLink::recheck)
+            .or_else(|| microphone.as_ref().map(Microphone::recheck));
         let mut links = Self {
             uplink,
             microphone,
             camera,
             devices_changed: None,
-            formats_read,
+            recheck,
             resubscribe_at: Instant::now(),
         };
         links.subscribe(Instant::now(), watch_devices);
@@ -90,9 +96,12 @@ impl Links {
         }
     }
 
-    /// When to read the camera's formats again after a failed read.
-    pub(in crate::session) fn formats_retry_deadline(&self) -> Option<Instant> {
-        let at = self.camera.as_ref()?.formats_retry()?;
+    /// When to sync the devices again: to read a camera's formats again after a failed read, or
+    /// to open a stream again that stopped.
+    pub(in crate::session) fn recheck_deadline(&self) -> Option<Instant> {
+        let camera = self.camera.as_ref().and_then(CameraLink::recheck_at);
+        let microphone = self.microphone.as_ref().and_then(Microphone::reopen_at);
+        let at = [camera, microphone].into_iter().flatten().min()?;
         Some(Instant::from_std(at))
     }
 
@@ -141,7 +150,7 @@ mod tests {
     fn links(offered: bool) -> Links {
         let (events, _) = async_channel::unbounded();
         let (_, receiver) = Uplink::new();
-        let microphone = offered.then(|| Microphone::new(events));
+        let microphone = offered.then(|| Microphone::new(events, Arc::default()));
         // `new` asks PipeWire; the tests set the subscription themselves.
         let mut links = Links::new(receiver, microphone, None);
         links.devices_changed = None;

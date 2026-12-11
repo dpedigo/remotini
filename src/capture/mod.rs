@@ -183,6 +183,12 @@ pub struct CameraSink {
     pub deliver: Box<dyn FnMut(Vec<u8>) + Send>,
 }
 
+/// Told why a stream stopped by itself after it opened: an error, PipeWire closing it, or the
+/// connection to PipeWire ending. Called at most once, on the PipeWire thread, and never for a stream
+/// closed by dropping it. It must not block, nor drop the [`CaptureStream`] there: dropping one waits
+/// for the PipeWire thread.
+pub type EndSink = Box<dyn FnOnce(String) + Send>;
+
 /// How long after a start attempt PipeWire is tried again.
 const RESTART_BACKOFF: Duration = Duration::from_secs(30);
 /// How long opening a stream or listing formats waits for the PipeWire thread to be ready.
@@ -367,8 +373,9 @@ impl Capture {
     /// Records from a microphone: 16-bit signed little-endian PCM, interleaved, at `rate` and
     /// `channels`, delivered to `on_audio` from the PipeWire thread in whatever chunk sizes arrive.
     /// PipeWire converts the device's format. `target` is the node name ([`Device::id`]) of the
-    /// microphone, or `None` to follow the system default as it changes. Dropping the stream closes
-    /// the device. Blocks for at most about 8 s, 5 of them only while PipeWire is starting.
+    /// microphone, or `None` to follow the system default as it changes. A named microphone that
+    /// goes away ends the stream (`ended`); it is not replaced by another. Dropping the stream
+    /// closes the device. Blocks for at most about 8 s, 5 of them only while PipeWire is starting.
     ///
     /// # Errors
     ///
@@ -379,8 +386,10 @@ impl Capture {
         rate: u32,
         channels: u16,
         on_audio: ByteSink,
+        ended: EndSink,
     ) -> anyhow::Result<CaptureStream> {
-        let id = self.start_microphone(target.map(str::to_owned), rate, channels, on_audio)?;
+        let id =
+            self.start_microphone(target.map(str::to_owned), rate, channels, on_audio, ended)?;
         Ok(CaptureStream {
             id,
             capture: self.clone(),
@@ -388,8 +397,9 @@ impl Capture {
     }
 
     /// Streams camera `device_id` (a node name, [`Device::id`]) in exactly `format`, each frame
-    /// going to `sink` from the PipeWire thread. Dropping the stream closes the device. Blocks for
-    /// at most about 8 s, 5 of them only while PipeWire is starting.
+    /// going to `sink` from the PipeWire thread. A camera that goes away ends the stream (`ended`).
+    /// Dropping the stream closes the device. Blocks for at most about 8 s, 5 of them only while
+    /// PipeWire is starting.
     ///
     /// # Errors
     ///
@@ -399,8 +409,9 @@ impl Capture {
         device_id: &str,
         format: CameraFormat,
         sink: CameraSink,
+        ended: EndSink,
     ) -> anyhow::Result<CaptureStream> {
-        let id = self.start_camera(device_id.to_owned(), format, sink)?;
+        let id = self.start_camera(device_id.to_owned(), format, sink, ended)?;
         Ok(CaptureStream {
             id,
             capture: self.clone(),

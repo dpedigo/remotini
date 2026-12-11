@@ -3,8 +3,11 @@
 //!
 //! The enumeration channel advertises a device named after the local camera from the start of the
 //! connection, whether the user has the camera on or not. Switching devices removes the old one and
-//! adds the new one. The local camera is only opened while Windows streams from it and the camera is
-//! on; while Windows streams and the camera is off, remote apps get black frames.
+//! adds the new one. A camera picked as the system default is kept while Windows streams from it and
+//! it is still there: a new default takes over when the stream stops, so a call doesn't lose its
+//! camera because another one was plugged in. The local camera is only opened while Windows streams
+//! from it and the camera is on; while Windows streams and the camera is off, remote apps get black
+//! frames.
 //!
 //! [`Camera`] outlives reconnects; [`CameraLink`] belongs to one connection and does the work on its
 //! active stage.
@@ -29,9 +32,9 @@ use tokio::sync::Notify;
 use super::uplink::Uplink;
 use super::{
     ActivityReporter, CaptureWish, Offloaded, Paced, Valve, ValveHandle, Worker, find_device,
-    shared_capture,
+    is_present, reopen_at, shared_capture, stopped_message,
 };
-use crate::capture::{CameraFormat, CameraSink, CaptureStream, Device, PixelFormat};
+use crate::capture::{CameraFormat, CameraSink, CaptureStream, Device, DeviceChoice, PixelFormat};
 use crate::session::{DeviceKind, SessionEvent};
 
 /// The only stream a camera has.
@@ -67,8 +70,10 @@ struct Inner {
     formats: Mutex<HashMap<String, Arc<Vec<Offered>>>>,
     /// Cameras whose formats are being read or could not be read, by device id.
     fetches: Mutex<HashMap<String, Fetch>>,
-    /// Woken when a read of formats ended, so the session loop looks at the camera again.
-    formats_read: Arc<Notify>,
+    /// Woken when the session loop should look at the camera again: a read of formats ended,
+    /// Windows stopped a stream (a new default camera may take over), or a stopped stream is to be
+    /// opened again. Shared with the microphone.
+    recheck: Arc<Notify>,
     /// One black frame for each format, made when first needed.
     black: Mutex<HashMap<CameraFormat, Option<Arc<Vec<u8>>>>>,
     /// Opens and closes local cameras and reads their formats, which can take seconds and must not
@@ -89,7 +94,10 @@ struct Status {
 }
 
 impl Camera {
-    pub(in crate::session) fn new(events: async_channel::Sender<SessionEvent>) -> Self {
+    pub(in crate::session) fn new(
+        events: async_channel::Sender<SessionEvent>,
+        recheck: Arc<Notify>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 reporter: ActivityReporter::new(DeviceKind::Camera, events),
@@ -98,7 +106,7 @@ impl Camera {
                 next_generation: AtomicU64::new(1),
                 formats: Mutex::new(HashMap::new()),
                 fetches: Mutex::new(HashMap::new()),
-                formats_read: Arc::new(Notify::new()),
+                recheck,
                 black: Mutex::new(HashMap::new()),
                 worker: Worker::new("camera-control"),
             }),
@@ -201,7 +209,7 @@ impl Camera {
                         }
                     }
                     drop(fetches);
-                    camera.inner.formats_read.notify_one();
+                    camera.inner.recheck.notify_one();
                 });
                 FormatsState::Reading
             }
@@ -280,6 +288,8 @@ fn read_formats(device: &Device) -> Result<Arc<Vec<Offered>>, String> {
 /// The camera offered, as advertised on this connection.
 struct Current {
     channel_name: String,
+    /// Offered as the system default, not as a chosen device.
+    followed_default: bool,
     /// Also names the device and numbers this redirection.
     gate: Arc<Gate>,
 }
@@ -299,14 +309,20 @@ pub(in crate::session) struct CameraLink {
 }
 
 impl CameraLink {
-    /// Woken whenever reading a camera's formats ended; the loop then calls [`Self::reconcile`].
-    pub(in crate::session) fn formats_read(&self) -> Arc<Notify> {
-        Arc::clone(&self.camera.inner.formats_read)
+    /// Woken whenever the camera should be looked at again; the loop then calls
+    /// [`Self::reconcile`].
+    pub(in crate::session) fn recheck(&self) -> Arc<Notify> {
+        Arc::clone(&self.camera.inner.recheck)
     }
 
-    /// When the session loop should call [`Self::reconcile`] to read the camera's formats again.
-    pub(in crate::session) fn formats_retry(&self) -> Option<Instant> {
-        self.formats_retry
+    /// When the session loop should call [`Self::reconcile`] again: to read the camera's formats
+    /// again, or to open a camera whose stream stopped.
+    pub(in crate::session) fn recheck_at(&self) -> Option<Instant> {
+        let reopen = self
+            .current
+            .as_ref()
+            .and_then(|current| current.gate.reopen_at());
+        [self.formats_retry, reopen].into_iter().flatten().min()
     }
 
     /// Registers the enumeration channel, which lists the cameras that are on when it opens.
@@ -338,6 +354,9 @@ impl CameraLink {
         // A camera is advertised only once its formats are known, so Windows never has to wait
         // for the device. Until then nothing is advertised; the read wakes the loop.
         self.formats_retry = None;
+        if let Some(current) = &self.current {
+            current.gate.reopen_if_due(Instant::now());
+        }
         let (wanted, mut problem) = match find_device(DeviceKind::Camera, &wish.device) {
             Ok(device) => match self.camera.formats_state(&device) {
                 FormatsState::Ready => (Some(device), None),
@@ -354,6 +373,23 @@ impl CameraLink {
             .current
             .as_ref()
             .map(|current| current.gate.device.id.as_str());
+        // A camera offered as the system default is kept while a remote app streams from it and
+        // it is still there: switching would take it away in the middle of a call. The new
+        // default takes over when the stream stops (`Gate::shutdown` wakes the loop).
+        if current_id != wanted_id
+            && wish.device == DeviceChoice::Default
+            && let Some(current) = &self.current
+            && current.followed_default
+            && current.gate.is_streaming()
+            && is_present(DeviceKind::Camera, &current.gate.device.id)
+        {
+            tracing::debug!(
+                device = %current.gate.device.id,
+                "keeping the camera a remote app uses; the new default takes over when it stops"
+            );
+            current.gate.set_on(wish.on);
+            return Vec::new();
+        }
         if current_id == wanted_id {
             match &self.current {
                 Some(current) => current.gate.set_on(wish.on),
@@ -369,7 +405,7 @@ impl CameraLink {
             messages.extend(self.remove(&current, stage));
         }
         if let Some(device) = wanted {
-            match self.add(&device, wish.on, stage) {
+            match self.add(&device, wish, stage) {
                 Ok((current, added)) => {
                     tracing::info!(
                         device = %device.id,
@@ -422,7 +458,7 @@ impl CameraLink {
     fn add(
         &self,
         device: &Device,
-        on: bool,
+        wish: &CaptureWish,
         stage: &mut ActiveStage,
     ) -> Result<(Current, Vec<SvcMessage>), String> {
         let number = self
@@ -447,7 +483,7 @@ impl CameraLink {
             generation,
             device: device.clone(),
             state: Mutex::new(GateState {
-                on,
+                on: wish.on,
                 streaming: None,
                 opens: 0,
             }),
@@ -482,7 +518,12 @@ impl CameraLink {
                 }
             }
         }
-        Ok((Current { channel_name, gate }, messages))
+        let current = Current {
+            channel_name,
+            followed_default: wish.device == DeviceChoice::Default,
+            gate,
+        };
+        Ok((current, messages))
     }
 }
 
@@ -660,7 +701,7 @@ struct Streaming {
     format: CameraFormat,
     period: Duration,
     /// The open local camera. Only while on.
-    local: Option<Offloaded<CaptureStream>>,
+    local: Option<Local>,
     /// The number of the open that is under way on the worker, if one is.
     opening: Option<u64>,
     /// Lets the local camera's frames through; closed as soon as the camera is turned off, while
@@ -669,8 +710,19 @@ struct Streaming {
     /// Answers requests with black frames. Only while the local camera is not delivering.
     feeder: Option<Paced>,
     /// Why the camera is on but not open. Also stops another try until the camera is turned off
-    /// and on, or Windows starts a new stream.
+    /// and on, or Windows starts a new stream, or `reopen_at`.
     problem: Option<String>,
+    /// When to open the camera again after its stream stopped by itself.
+    reopen_at: Option<Instant>,
+}
+
+/// The open local camera.
+struct Local {
+    /// The number of the open that made it.
+    attempt: u64,
+    opened_at: Instant,
+    /// Dropping it closes the camera.
+    _stream: Offloaded<CaptureStream>,
 }
 
 impl Gate {
@@ -695,6 +747,7 @@ impl Gate {
             valve: None,
             feeder: None,
             problem: None,
+            reopen_at: None,
         });
         self.settle(&mut state);
     }
@@ -702,8 +755,19 @@ impl Gate {
     /// The stream ended: nothing is open any more.
     fn shutdown(self: &Arc<Self>) {
         let mut state = self.state.locked();
-        state.streaming = None;
+        let stopped = state.streaming.take().is_some();
         self.settle(&mut state);
+        drop(state);
+        // A new default camera kept waiting while this one streamed (see `reconcile`) can take
+        // over now.
+        if stopped {
+            self.camera.inner.recheck.notify_one();
+        }
+    }
+
+    /// Whether Windows streams from this camera.
+    fn is_streaming(&self) -> bool {
+        self.state.locked().streaming.is_some()
     }
 
     /// Starts opening or closes the local camera and starts or stops the black frames to fit `on`
@@ -742,6 +806,7 @@ impl Gate {
             streaming.local = None;
             streaming.opening = None;
             streaming.problem = None;
+            streaming.reopen_at = None;
         }
         if streaming.local.is_some() {
             streaming.feeder = None;
@@ -770,6 +835,14 @@ impl Gate {
     ) {
         let requests = sink.clone();
         let delivering = valve.clone();
+        // Weak: the PipeWire thread keeps the callback until the stream closes, and the gate keeps
+        // the stream, so a strong reference would keep both alive.
+        let gate = Arc::downgrade(self);
+        let ended = Box::new(move |reason: String| {
+            if let Some(gate) = gate.upgrade() {
+                gate.ended(attempt, &reason);
+            }
+        });
         // Looked up now: PipeWire's thread may have been restarted since the camera was added.
         let opened = shared_capture()
             .map_err(anyhow::Error::msg)
@@ -788,6 +861,7 @@ impl Gate {
                             }
                         }),
                     },
+                    ended,
                 )
             });
         // A stream nobody wants any more is closed here, after the lock is gone.
@@ -802,7 +876,11 @@ impl Gate {
                 (Some(streaming), Ok(stream)) => {
                     tracing::info!(device = %self.device.name, ?format, "camera opened");
                     streaming.opening = None;
-                    streaming.local = Some(Offloaded::new(stream, &self.camera.inner.worker));
+                    streaming.local = Some(Local {
+                        attempt,
+                        opened_at: Instant::now(),
+                        _stream: Offloaded::new(stream, &self.camera.inner.worker),
+                    });
                     streaming.problem = None;
                     self.settle(&mut state);
                 }
@@ -818,6 +896,51 @@ impl Gate {
             }
         }
         drop(unwanted);
+    }
+
+    /// The local camera of open number `attempt` stopped by itself (called on the PipeWire
+    /// thread): black frames take over, and the camera is opened again after a delay if it had
+    /// been running for a while.
+    fn ended(self: &Arc<Self>, attempt: u64, reason: &str) {
+        let mut state = self.state.locked();
+        let Some(streaming) = state.streaming.as_mut() else {
+            return;
+        };
+        let ran = match &streaming.local {
+            Some(local) if local.attempt == attempt => local.opened_at.elapsed(),
+            // Stopped before `open_local` took it, which then closes it as unwanted.
+            _ if streaming.opening == Some(attempt) => Duration::ZERO,
+            _ => return,
+        };
+        streaming.valve = None;
+        streaming.local = None;
+        streaming.opening = None;
+        streaming.problem = Some(stopped_message(&self.device, reason));
+        streaming.reopen_at = reopen_at(ran, Instant::now());
+        let reopens = streaming.reopen_at.is_some();
+        self.settle(&mut state);
+        drop(state);
+        if reopens {
+            self.camera.inner.recheck.notify_one();
+        }
+    }
+
+    /// When the camera is to be opened again after its stream stopped by itself.
+    fn reopen_at(&self) -> Option<Instant> {
+        self.state.locked().streaming.as_ref()?.reopen_at
+    }
+
+    /// Opens the camera again if its stream stopped and `reopen_at` has come.
+    fn reopen_if_due(self: &Arc<Self>, now: Instant) {
+        let mut state = self.state.locked();
+        if let Some(streaming) = state.streaming.as_mut()
+            && streaming.reopen_at.is_some_and(|at| at <= now)
+        {
+            tracing::info!(device = %self.device.name, "opening the camera again");
+            streaming.reopen_at = None;
+            streaming.problem = None;
+            self.settle(&mut state);
+        }
     }
 
     /// Answers Windows' sample requests with a black frame, no faster than the frame rate.
@@ -1117,7 +1240,7 @@ mod tests {
     #[test]
     fn a_failed_read_tells_the_link_when_to_look_again() {
         let (events, _) = async_channel::unbounded();
-        let camera = Camera::new(events);
+        let camera = Camera::new(events, Arc::default());
         let device = Device {
             id: "cam.a".into(),
             name: "Cam".into(),
@@ -1142,7 +1265,7 @@ mod tests {
     #[test]
     fn a_camera_with_cached_formats_is_ready_without_reading() {
         let (events, _) = async_channel::unbounded();
-        let camera = Camera::new(events);
+        let camera = Camera::new(events, Arc::default());
         let device = Device {
             id: "cam.a".into(),
             name: "Cam".into(),
@@ -1228,7 +1351,7 @@ mod tests {
     #[test]
     fn a_report_for_a_replaced_device_is_ignored() {
         let (events, receiver) = async_channel::unbounded();
-        let camera = Camera::new(events);
+        let camera = Camera::new(events, Arc::default());
         camera.retarget(1, None);
         camera.report_stream(1, true, true, None);
         camera.retarget(2, None);

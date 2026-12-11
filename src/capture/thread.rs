@@ -33,8 +33,8 @@ use smallvec::SmallVec;
 
 use super::format::{self, Plane};
 use super::{
-    CameraFormat, CameraSink, Capture, CaptureInner, Device, DeviceKind, DeviceList, PixelFormat,
-    Readiness, Shared,
+    CameraFormat, CameraSink, Capture, CaptureInner, Device, DeviceKind, DeviceList, EndSink,
+    PixelFormat, Readiness, Shared,
 };
 
 /// How long opening a stream may take before the caller gives up.
@@ -58,6 +58,7 @@ pub(super) enum Command {
         rate: u32,
         channels: u16,
         on_audio: AudioSink,
+        ended: EndSink,
         ready: Ready,
     },
     OpenCamera {
@@ -65,6 +66,7 @@ pub(super) enum Command {
         target: String,
         format: CameraFormat,
         sink: CameraSink,
+        ended: EndSink,
         ready: Ready,
     },
     CameraFormats {
@@ -153,6 +155,30 @@ struct ActiveStream {
     name: String,
     stream: StreamRc,
     listener: Box<dyn Any>,
+    end: EndNotice,
+}
+
+/// Tells a stream's owner, once, that the stream stopped by itself. Shared by the stream's
+/// callbacks and its entry in [`State::streams`]; closing the stream disarms it.
+#[derive(Clone)]
+struct EndNotice(Rc<RefCell<Option<EndSink>>>);
+
+impl EndNotice {
+    fn new(sink: EndSink) -> Self {
+        Self(Rc::new(RefCell::new(Some(sink))))
+    }
+
+    fn fire(&self, name: &str, reason: &str) {
+        let sink = self.0.borrow_mut().take();
+        if let Some(sink) = sink {
+            tracing::warn!(%name, %reason, "capture stream stopped");
+            sink(reason.to_owned());
+        }
+    }
+
+    fn disarm(&self) {
+        self.0.borrow_mut().take();
+    }
 }
 
 struct State {
@@ -255,11 +281,15 @@ fn run(
                 }
             })
             .error(move |id, seq, res, message| {
-                tracing::warn!(id, seq, res, "PipeWire error: {message}");
-                if id == 0
-                    && let Some(main_loop) = quit.upgrade()
-                {
-                    main_loop.quit();
+                // Only a broken connection ends the loop. Other errors (an object that was
+                // destroyed, a failed request) concern one object, whose owner hears of it.
+                if id == 0 && res == -libc::EPIPE {
+                    tracing::warn!(seq, "PipeWire error: {message}");
+                    if let Some(main_loop) = quit.upgrade() {
+                        main_loop.quit();
+                    }
+                } else {
+                    tracing::debug!(id, seq, res, "PipeWire error: {message}");
                 }
             })
             .register()
@@ -285,6 +315,9 @@ fn run(
     // Streams close with the loop; drop them while it still exists.
     let streams = std::mem::take(&mut state.borrow_mut().streams);
     for (_, active) in streams {
+        active
+            .end
+            .fire(&active.name, "the connection to PipeWire ended");
         close_stream(active);
     }
     Err(anyhow!("the PipeWire connection ended"))
@@ -423,17 +456,11 @@ fn handle(state: &StateRef, command: Command) {
             rate,
             channels,
             on_audio,
+            ended,
             ready,
         } => {
-            let result = open_microphone(
-                state,
-                id,
-                target.as_deref(),
-                rate,
-                channels,
-                on_audio,
-                &ready,
-            );
+            let owner = Owner::new(id, &ready, ended);
+            let result = open_microphone(state, owner, target.as_deref(), rate, channels, on_audio);
             if let Err(error) = result {
                 let _ = ready.send(Err(format!("{error:#}")));
             }
@@ -443,9 +470,11 @@ fn handle(state: &StateRef, command: Command) {
             target,
             format,
             sink,
+            ended,
             ready,
         } => {
-            if let Err(error) = open_camera(state, id, &target, format, sink, &ready) {
+            let owner = Owner::new(id, &ready, ended);
+            if let Err(error) = open_camera(state, owner, &target, format, sink) {
                 let _ = ready.send(Err(format!("{error:#}")));
             }
         }
@@ -469,7 +498,9 @@ fn close_stream(active: ActiveStream) {
         name,
         stream,
         listener,
+        end,
     } = active;
+    end.disarm();
     drop(listener);
     if let Err(error) = stream.disconnect() {
         tracing::debug!(%error, "disconnecting a stream failed");
@@ -478,8 +509,27 @@ fn close_stream(active: ActiveStream) {
     tracing::info!(%name, "capture stream closed");
 }
 
-/// Reports the first settled state of a stream to the opener.
-fn report_state(ready: &mut Option<Ready>, name: &str, state: &StreamState) {
+/// Who a stream being opened answers to: its id in [`State::streams`], the opener waiting for it to
+/// open, and the owner to tell when it stops.
+struct Owner {
+    id: u64,
+    ready: Ready,
+    end: EndNotice,
+}
+
+impl Owner {
+    fn new(id: u64, ready: &Ready, ended: EndSink) -> Self {
+        Self {
+            id,
+            ready: ready.clone(),
+            end: EndNotice::new(ended),
+        }
+    }
+}
+
+/// Reports the first settled state of a stream to the opener, and its end, once it opened, to
+/// the owner.
+fn report_state(ready: &mut Option<Ready>, end: &EndNotice, name: &str, state: &StreamState) {
     tracing::debug!(%name, ?state, "capture stream state");
     match state {
         StreamState::Paused | StreamState::Streaming => {
@@ -487,13 +537,19 @@ fn report_state(ready: &mut Option<Ready>, name: &str, state: &StreamState) {
                 let _ = ready.send(Ok(()));
             }
         }
-        StreamState::Error(message) => {
-            tracing::warn!(%name, %message, "capture stream failed");
-            if let Some(ready) = ready.take() {
+        StreamState::Error(message) => match ready.take() {
+            Some(ready) => {
+                tracing::warn!(%name, %message, "capture stream failed");
                 let _ = ready.send(Err(message.clone()));
             }
+            None => end.fire(name, message),
+        },
+        StreamState::Unconnected => {
+            if ready.is_none() {
+                end.fire(name, "PipeWire closed the stream");
+            }
         }
-        StreamState::Unconnected | StreamState::Connecting => {}
+        StreamState::Connecting => {}
     }
 }
 
@@ -501,16 +557,16 @@ struct MicrophoneData {
     name: String,
     on_audio: AudioSink,
     ready: Option<Ready>,
+    end: EndNotice,
 }
 
 fn open_microphone(
     state: &StateRef,
-    id: u64,
+    owner: Owner,
     target: Option<&str>,
     rate: u32,
     channels: u16,
     on_audio: AudioSink,
-    ready: &Ready,
 ) -> anyhow::Result<()> {
     if let Some(target) = target {
         ensure_present(state, DeviceKind::Microphone, target)?;
@@ -533,11 +589,14 @@ fn open_microphone(
     let data = MicrophoneData {
         name: name.clone(),
         on_audio,
-        ready: Some(ready.clone()),
+        ready: Some(owner.ready),
+        end: owner.end.clone(),
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
-        .state_changed(|_, data, _, new| report_state(&mut data.ready, &data.name, &new))
+        .state_changed(|_, data, _, new| {
+            report_state(&mut data.ready, &data.end, &data.name, &new);
+        })
         .process(|stream, data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
@@ -565,21 +624,33 @@ fn open_microphone(
         .connect(
             Direction::Input,
             None,
-            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            connect_flags(target.is_some()),
             &mut [pod],
         )
         .map_err(|error| anyhow!("connecting the microphone stream: {error}"))?;
 
     tracing::info!(%name, rate, channels, "microphone stream opened");
     state.borrow_mut().streams.insert(
-        id,
+        owner.id,
         ActiveStream {
             name: format!("microphone {name}"),
             stream,
             listener: Box::new(listener),
+            end: owner.end,
         },
     );
     Ok(())
+}
+
+/// How a stream connects. One for a chosen device (`targeted`) is not moved to another device
+/// when its device goes away: it fails, and its owner hears of it.
+fn connect_flags(targeted: bool) -> StreamFlags {
+    let flags = StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS;
+    if targeted {
+        flags | StreamFlags::DONT_RECONNECT
+    } else {
+        flags
+    }
 }
 
 /// Fails unless a device of `kind` named `id` is in the registry. Without the check PipeWire would
@@ -602,16 +673,16 @@ struct CameraData {
     format: CameraFormat,
     sink: CameraSink,
     ready: Option<Ready>,
+    end: EndNotice,
     warned: bool,
 }
 
 fn open_camera(
     state: &StateRef,
-    id: u64,
+    owner: Owner,
     target: &str,
     format: CameraFormat,
     sink: CameraSink,
-    ready: &Ready,
 ) -> anyhow::Result<()> {
     ensure_present(state, DeviceKind::Camera, target)?;
     let core = state.borrow().core.clone();
@@ -629,12 +700,15 @@ fn open_camera(
         name: target.to_owned(),
         format,
         sink,
-        ready: Some(ready.clone()),
+        ready: Some(owner.ready),
+        end: owner.end.clone(),
         warned: false,
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
-        .state_changed(|_, data, _, new| report_state(&mut data.ready, &data.name, &new))
+        .state_changed(|_, data, _, new| {
+            report_state(&mut data.ready, &data.end, &data.name, &new);
+        })
         .process(|stream, data| {
             // Taking the buffer and dropping it unused hands it back to PipeWire.
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -690,18 +764,19 @@ fn open_camera(
         .connect(
             Direction::Input,
             None,
-            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+            connect_flags(true),
             &mut [pod, buffers],
         )
         .map_err(|error| anyhow!("connecting the camera stream: {error}"))?;
 
     tracing::info!(device = target, ?format, "camera stream opened");
     state.borrow_mut().streams.insert(
-        id,
+        owner.id,
         ActiveStream {
             name: format!("camera {target}"),
             stream,
             listener: Box::new(listener),
+            end: owner.end,
         },
     );
     Ok(())
@@ -771,6 +846,7 @@ impl Capture {
         rate: u32,
         channels: u16,
         on_audio: AudioSink,
+        ended: EndSink,
     ) -> anyhow::Result<u64> {
         self.await_ready()?;
         let id = self.next_id();
@@ -781,6 +857,7 @@ impl Capture {
             rate,
             channels,
             on_audio,
+            ended,
             ready,
         })?;
         self.await_open(id, &answer)?;
@@ -792,6 +869,7 @@ impl Capture {
         target: String,
         format: CameraFormat,
         sink: CameraSink,
+        ended: EndSink,
     ) -> anyhow::Result<u64> {
         self.await_ready()?;
         let id = self.next_id();
@@ -801,6 +879,7 @@ impl Capture {
             target,
             format,
             sink,
+            ended,
             ready,
         })?;
         self.await_open(id, &answer)?;
