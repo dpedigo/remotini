@@ -48,7 +48,7 @@ fn main() -> glib::ExitCode {
         .application_id(APP_ID)
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    app.connect_startup(|_| ui::install_css());
+    app.connect_startup(|_| ui::start());
     app.connect_activate(move |app| ui::present_connect_window(app, &options));
     // Arguments are handled above; GApplication would treat a host as a file to open.
     app.run_with_args::<&str>(&[])

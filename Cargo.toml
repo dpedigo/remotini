@@ -38,6 +38,8 @@ ironrdp-rdpeai = { git = "https://github.com/Devolutions/IronRDP", rev = "885882
 ironrdp-rdpecam = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
 # Encodes the black frame for a camera that is off.
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+# Reads the XKB rules, to name the local keyboard layout to the server (session/connect/keyboard/rules.rs).
+quick-xml = "0.41"
 # Local microphones and cameras. Builds against the system libpipewire (pipewire-devel).
 pipewire = "0.10"
 

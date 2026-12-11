@@ -82,6 +82,10 @@ pass show vm | remotini --user alice --password-stdin --connect host  # scripted
 
 In full screen, rest the pointer at the top centre of the screen to show the window controls. The header bar's menu has **Send Keys** for common combinations.
 
+### Keyboard layout
+
+The remote computer is told the keyboard layout active when the session connects. Windows uses it on its login screen and adds it to a new session; a session that was already running keeps its layouts. Switching layouts during the session doesn't reach it. A layout Windows has no equivalent for (Colemak-DH or Neo, for example) leaves the choice to the remote computer. Some layouts, such as Colemak, exist only in Windows 11.
+
 ### Connection settings
 
 - **Send system shortcuts** (Advanced): when Super, Alt+Tab and similar keys go to the remote computer: in full screen only (default), always, or never. The keyboard button in the header bar switches it during a session.

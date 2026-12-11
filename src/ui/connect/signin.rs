@@ -9,6 +9,7 @@ use gtk::glib;
 use super::ConnectWindow;
 use crate::profiles::{Saved, SignIn, parse_endpoint, secrets};
 use crate::session::Password;
+use crate::ui::keyboard;
 use crate::ui::remote::{self, Closed, SessionPlan};
 
 const CANCEL: &str = "cancel";
@@ -106,6 +107,20 @@ impl ConnectWindow {
     /// or the prompt, in that order; signing in on the remote login screen needs none.
     pub(super) fn attempt_connect(self: &Rc<Self>) {
         if self.connecting.get() {
+            return;
+        }
+        if !keyboard::is_ready() {
+            // The connection names the keyboard layout, which GDK knows only once the
+            // compositor's keymap arrives, just after launch.
+            let Some(busy) = self.begin_connecting() else {
+                return;
+            };
+            let this = Rc::clone(self);
+            glib::spawn_future_local(async move {
+                keyboard::ready().await;
+                drop(busy);
+                this.attempt_connect();
+            });
             return;
         }
         if let Err(message) = parse_endpoint(&self.general.host.text()) {
@@ -252,14 +267,18 @@ impl ConnectWindow {
         };
         let profile = self.read_profile();
         let plan = SessionPlan::new(&profile.monitors, profile.fullscreen);
-        let params =
-            match profile.connect_params(password, &plan.display, self.graphics_pipeline.get()) {
-                Ok(params) => params,
-                Err(message) => {
-                    self.ask_in_form(message);
-                    return;
-                }
-            };
+        let params = match profile.connect_params(
+            password,
+            &plan.display,
+            self.graphics_pipeline.get(),
+            keyboard::layout_name(),
+        ) {
+            Ok(params) => params,
+            Err(message) => {
+                self.ask_in_form(message);
+                return;
+            }
+        };
 
         let this = Rc::clone(self);
         let on_closed = move |closed| this.show_again(closed);

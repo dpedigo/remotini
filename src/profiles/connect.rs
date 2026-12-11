@@ -14,7 +14,8 @@ pub struct InitialDisplay {
 }
 
 impl Profile {
-    /// What to connect with: this profile, `password`, and the display the windows will show.
+    /// What to connect with: this profile, `password`, the display the windows will show, and the
+    /// local keyboard layout (its XKB description, [`ConnectParams::keyboard_layout`]).
     ///
     /// The host is parsed as [`parse_endpoint`] does, and `DOMAIN\user` is split into domain and
     /// user. With [`SignIn::LoginScreen`] no credentials are sent at all: user name, password
@@ -28,6 +29,7 @@ impl Profile {
         password: Password,
         display: &InitialDisplay,
         graphics_pipeline: bool,
+        keyboard_layout: Option<String>,
     ) -> Result<ConnectParams, &'static str> {
         let (host, port) = parse_endpoint(&self.host)?;
         let login_screen = self.sign_in == SignIn::LoginScreen;
@@ -56,6 +58,7 @@ impl Profile {
             graphics_pipeline,
             prevent_lock: self.prevent_lock,
             shared_folders: self.shared_folders.clone(),
+            keyboard_layout,
         })
     }
 }
@@ -150,7 +153,12 @@ mod tests {
     #[test]
     fn carries_the_profile_and_display() {
         let params = profile()
-            .connect_params(Password("secret".into()), &display(), true)
+            .connect_params(
+                Password("secret".into()),
+                &display(),
+                true,
+                Some("German".into()),
+            )
             .unwrap();
         assert_eq!((params.host.as_str(), params.port), ("fe80::1", 3390));
         assert_eq!(params.domain.as_deref(), Some("CORP"));
@@ -164,6 +172,7 @@ mod tests {
         assert_eq!(params.visual_effects, profile().visual_effects);
         assert_eq!(params.reconnect, profile().reconnect);
         assert!(params.graphics_pipeline);
+        assert_eq!(params.keyboard_layout.as_deref(), Some("German"));
     }
 
     #[test]
@@ -171,7 +180,7 @@ mod tests {
         let mut profile = profile();
         profile.sign_in = SignIn::LoginScreen;
         let params = profile
-            .connect_params(Password("secret".into()), &display(), false)
+            .connect_params(Password("secret".into()), &display(), false, None)
             .unwrap();
         assert!(params.login_screen);
         assert_eq!(params.username, "");
@@ -186,7 +195,7 @@ mod tests {
         profile.host = "host:0".into();
         assert_eq!(
             profile
-                .connect_params(Password::default(), &display(), true)
+                .connect_params(Password::default(), &display(), true, None)
                 .unwrap_err(),
             "Invalid port"
         );

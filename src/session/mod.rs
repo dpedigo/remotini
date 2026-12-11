@@ -82,6 +82,10 @@ pub struct ConnectParams {
     pub prevent_lock: bool,
     /// Local folders the remote computer sees as drives.
     pub shared_folders: Vec<SharedFolder>,
+    /// The local keyboard layout, by its XKB description ("German (Neo 2)"). The server is told
+    /// the matching Windows layout; with `None`, or a layout Windows has no equivalent for, the
+    /// server picks one.
+    pub keyboard_layout: Option<String>,
 }
 
 #[cfg(test)]
@@ -107,6 +111,7 @@ impl ConnectParams {
             graphics_pipeline: true,
             prevent_lock: false,
             shared_folders: Vec::new(),
+            keyboard_layout: None,
         }
     }
 }

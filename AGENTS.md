@@ -58,6 +58,7 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 | Shared folders | `session/drives.rs`; the form's group in `ui/connect/folders.rs` |
 | Microphone, camera | `session/devices/`: `microphone.rs`, `camera.rs`, `links.rs` (one connection's channels); `capture/`; UI in `ui/remote/capture.rs`, `ui/devices.rs` |
 | Keyboard, mouse, shortcuts | `ui/remote/input.rs`, `keymap.rs` (evdev → RDP scancodes) |
+| Keyboard layout named to the server | `session/connect/keyboard/`: `rules.rs` (XKB rules), `layouts.rs` (XKB to Windows layout table); `ui/keyboard.rs` (the active layout from GDK) |
 | Session window chrome | `ui/remote/window.rs`, `header.rs`, `reconnect.rs` (overlay), `dialogs.rs` |
 | Connect window | `ui/connect/`: `list.rs`, `form.rs`, `folders.rs` (shared folders), `signin.rs` (password prompt, keyring), `import_export.rs` |
 | Keyring | `profiles/secrets.rs` (`oo7`) |

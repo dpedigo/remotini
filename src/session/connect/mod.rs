@@ -4,6 +4,7 @@
 
 mod config;
 mod errors;
+mod keyboard;
 mod trust;
 
 use std::io;

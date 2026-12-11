@@ -2,12 +2,13 @@
 //! monitors, codecs).
 
 use ironrdp::connector::{AudioPlaybackMode, BitmapConfig, Credentials, DesktopSize};
-use ironrdp::pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
+use ironrdp::pdu::gcc::{ConnectionType, RdpVersion};
 use ironrdp::pdu::rdp::capability_sets::{
     MajorPlatformType, RailSupportLevel, client_codecs_capabilities,
 };
 use ironrdp::pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 
+use super::keyboard::Keyboard;
 use crate::session::layout::{self, MonitorPlan};
 use crate::session::{ConnectParams, Effects, VisualEffects};
 
@@ -123,6 +124,7 @@ pub(super) fn build_config(
             layout::saturating_u16(height),
         )
     });
+    let keyboard = Keyboard::for_layout_name(params.keyboard_layout.as_deref());
     let bitmap = client_codecs_capabilities(&[])
         .ok()
         .map(|codecs| BitmapConfig {
@@ -144,9 +146,9 @@ pub(super) fn build_config(
         enable_tls: true,
         enable_credssp: !login_screen,
         enable_standard_rdp_security: false,
-        keyboard_type: KeyboardType::IBM_ENHANCED,
-        keyboard_subtype: 0,
-        keyboard_layout: 0,
+        keyboard_type: keyboard.kind,
+        keyboard_subtype: keyboard.subtype,
+        keyboard_layout: keyboard.layout,
         keyboard_functional_keys_count: 12,
         // IronRDP always sets VALID_CONNECTION_TYPE and SUPPORT_NET_CHAR_AUTODETECT in the early
         // capability flags, and answers the server's measurements, so auto-detect needs nothing else.
