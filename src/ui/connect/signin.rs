@@ -10,7 +10,7 @@ use gtk::glib;
 use super::ConnectWindow;
 use crate::profiles::secrets::{self, Secret};
 use crate::profiles::{Profile, Saved, SignIn, parse_endpoint};
-use crate::session::Password;
+use crate::session::{Authentication, Password};
 use crate::ui::keyboard;
 use crate::ui::remote::{self, Closed, SessionPlan};
 use crate::ui::widgets;
@@ -363,9 +363,14 @@ impl ConnectWindow {
             }
         };
 
+        // Only Entra keeps a sign-in. Set even if the form changed to another way of signing in
+        // while the keyring was read: the session signs in as chosen when Connect was clicked,
+        // never with the empty password the other ways would get here.
         let on_sign_in_kept = keep_sign_in.map(|(saved, refresh_token)| {
-            params.keep_entra_sign_in = true;
-            params.entra_refresh_token = refresh_token;
+            params.authentication = Authentication::Entra {
+                refresh_token,
+                keep: true,
+            };
             let this = Rc::clone(self);
             let (id, name) = (saved.id, saved.profile.name);
             Box::new(move |refresh_token: Password| {

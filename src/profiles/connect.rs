@@ -20,9 +20,9 @@ impl Profile {
     /// local keyboard layout (its XKB description, [`ConnectParams::keyboard_layout`]).
     ///
     /// The host is parsed as [`parse_endpoint`] does, and `DOMAIN\user` is split into domain and
-    /// user. With [`SignIn::LoginScreen`] no credentials are sent at all: user name, password
-    /// and domain are left empty, whatever the profile or `password` hold. With [`SignIn::Entra`]
-    /// the password is left empty.
+    /// user. `password` is used only with [`SignIn::Password`]. With [`SignIn::LoginScreen`] no
+    /// credentials are sent at all: user name and domain are left empty too. With
+    /// [`SignIn::Entra`] no sign-in is kept; the caller sets one in [`Authentication::Entra`].
     ///
     /// # Errors
     ///
@@ -46,25 +46,20 @@ impl Profile {
         } else {
             (None, String::new())
         };
-        let password = if self.sign_in.uses_password() {
-            password
-        } else {
-            Password::default()
-        };
         let authentication = match self.sign_in {
-            SignIn::Password => Authentication::Password,
+            SignIn::Password => Authentication::Password(password),
             SignIn::LoginScreen => Authentication::LoginScreen,
-            SignIn::Entra => Authentication::Entra,
+            SignIn::Entra => Authentication::Entra {
+                refresh_token: None,
+                keep: false,
+            },
         };
         Ok(ConnectParams {
             host,
             port,
             username,
-            password,
             domain,
             authentication,
-            entra_refresh_token: None,
-            keep_entra_sign_in: false,
             desktop_size: display.desktop_size,
             scale_factor: display.scale_factor,
             clipboard: self.clipboard,
@@ -182,8 +177,10 @@ mod tests {
         assert_eq!((params.host.as_str(), params.port), ("fe80::1", 3390));
         assert_eq!(params.domain.as_deref(), Some("CORP"));
         assert_eq!(params.username, "jdoe");
-        assert_eq!(params.password.0, "secret");
-        assert_eq!(params.authentication, Authentication::Password);
+        assert_eq!(
+            params.authentication,
+            Authentication::Password(Password("secret".into()))
+        );
         assert_eq!(params.desktop_size, (2560, 800));
         assert_eq!(params.scale_factor, 125);
         assert_eq!(params.monitors, display().monitors);
@@ -203,7 +200,6 @@ mod tests {
             .unwrap();
         assert_eq!(params.authentication, Authentication::LoginScreen);
         assert_eq!(params.username, "");
-        assert_eq!(params.password, Password::default());
         assert_eq!(params.domain, None);
         assert!(!params.graphics_pipeline);
     }
@@ -217,9 +213,14 @@ mod tests {
         let params = profile
             .connect_params(Password("secret".into()), &display(), true, None)
             .unwrap();
-        assert_eq!(params.authentication, Authentication::Entra);
+        assert_eq!(
+            params.authentication,
+            Authentication::Entra {
+                refresh_token: None,
+                keep: false,
+            }
+        );
         assert_eq!(params.username, "jdoe@corp.example");
-        assert_eq!(params.password, Password::default());
     }
 
     #[test]

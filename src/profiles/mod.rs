@@ -93,11 +93,6 @@ pub enum SignIn {
 }
 
 impl SignIn {
-    /// Whether signing in this way sends a password.
-    pub fn uses_password(self) -> bool {
-        self == Self::Password
-    }
-
     /// Whether signing in this way uses the user name.
     pub fn uses_username(self) -> bool {
         self != Self::LoginScreen

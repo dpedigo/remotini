@@ -72,7 +72,7 @@ pub(super) fn describe_connector_error(
             "This account isn't allowed to connect to the remote computer. An administrator can add it to the Remote Desktop Users group"
         ),
         ConnectorErrorKind::Negotiation(failure) => {
-            match negotiation_refusal(failure.code(), params.authentication) {
+            match negotiation_refusal(failure.code(), &params.authentication) {
                 Some(message) => {
                     tracing::info!(%detail, "the server refused the security settings");
                     anyhow!(message)
@@ -89,13 +89,10 @@ pub(super) fn describe_connector_error(
                 None => anyhow!(message),
                 // Keep the network failure's kind so a reconnect can recognise it. During sign-in
                 // only with Entra: retrying a token, unlike a password, can't lock the account.
-                Some(kind)
-                    if stage == Stage::Negotiation
-                        || params.authentication == Authentication::Entra =>
-                {
+                Some(kind) if stage == Stage::Negotiation || params.authentication.is_entra() => {
                     net_error(kind, message)
                 }
-                Some(_) if params.authentication == Authentication::LoginScreen => anyhow!(
+                Some(_) if matches!(params.authentication, Authentication::LoginScreen) => anyhow!(
                     "The server closed the connection while the session was being set up ({detail})"
                 ),
                 Some(_) => anyhow!(
@@ -166,15 +163,17 @@ fn sign_in_refusal(error: &sspi::Error) -> Option<&'static str> {
 const CLOCK_SKEW: &str = "The clocks of this computer and the remote computer or its domain differ too much. Correct the time and connect again";
 
 /// A readable message for a security protocol the server refused during negotiation.
-fn negotiation_refusal(code: FailureCode, authentication: Authentication) -> Option<&'static str> {
+fn negotiation_refusal(code: FailureCode, authentication: &Authentication) -> Option<&'static str> {
     let message = match code {
         // Asked for Entra only, a server that doesn't offer it names the protocol it wants.
         FailureCode::SSL_REQUIRED_BY_SERVER | FailureCode::HYBRID_REQUIRED_BY_SERVER
-            if authentication == Authentication::Entra =>
+            if authentication.is_entra() =>
         {
             "The remote computer doesn't accept Microsoft Entra ID sign-in. It must be joined to Microsoft Entra ID and allow Entra sign-in for Remote Desktop; otherwise choose Password under Sign in with"
         }
-        FailureCode::HYBRID_REQUIRED_BY_SERVER if authentication == Authentication::LoginScreen => {
+        FailureCode::HYBRID_REQUIRED_BY_SERVER
+            if matches!(authentication, Authentication::LoginScreen) =>
+        {
             "The remote computer requires network level authentication. Choose Password under Sign in with"
         }
         FailureCode::SSL_NOT_ALLOWED_BY_SERVER => {
@@ -197,6 +196,14 @@ fn negotiation_refusal(code: FailureCode, authentication: Authentication) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Password;
+
+    fn entra() -> Authentication {
+        Authentication::Entra {
+            refresh_token: None,
+            keep: false,
+        }
+    }
 
     fn dropped(stage: Stage) -> anyhow::Error {
         let error = <ConnectorError as ironrdp::connector::ConnectorErrorExt>::custom(
@@ -244,10 +251,11 @@ mod tests {
     #[test]
     fn requiring_nla_points_at_the_sign_in_choice_only_without_it() {
         let hybrid = FailureCode::HYBRID_REQUIRED_BY_SERVER;
-        assert!(negotiation_refusal(hybrid, Authentication::LoginScreen).is_some());
-        assert!(negotiation_refusal(hybrid, Authentication::Password).is_none());
+        let password = Authentication::Password(Password::default());
+        assert!(negotiation_refusal(hybrid, &Authentication::LoginScreen).is_some());
+        assert!(negotiation_refusal(hybrid, &password).is_none());
         let legacy = FailureCode::SSL_NOT_ALLOWED_BY_SERVER;
-        assert!(negotiation_refusal(legacy, Authentication::Password).is_some());
+        assert!(negotiation_refusal(legacy, &password).is_some());
     }
 
     #[test]
@@ -256,7 +264,7 @@ mod tests {
             FailureCode::SSL_REQUIRED_BY_SERVER,
             FailureCode::HYBRID_REQUIRED_BY_SERVER,
         ] {
-            let message = negotiation_refusal(code, Authentication::Entra).unwrap();
+            let message = negotiation_refusal(code, &entra()).unwrap();
             assert!(
                 message.contains("doesn't accept Microsoft Entra ID"),
                 "{message}"
@@ -271,7 +279,7 @@ mod tests {
             io::Error::from(io::ErrorKind::ConnectionReset),
         );
         let mut params = ConnectParams::for_tests();
-        params.authentication = Authentication::Entra;
+        params.authentication = entra();
         let error = describe_connector_error(&error, &params, Stage::SignIn);
         assert!(reconnect::is_network_drop(&error));
     }

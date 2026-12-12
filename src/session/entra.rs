@@ -95,7 +95,7 @@ pub(super) struct Entra {
     resource: String,
     login_hint: Option<String>,
     token: Option<Token>,
-    /// Report each refresh token ([`ConnectParams::keep_entra_sign_in`]).
+    /// Report each refresh token (`keep` of [`super::Authentication::Entra`]).
     keep: bool,
 }
 
@@ -139,12 +139,17 @@ impl Failure {
 }
 
 impl Entra {
-    /// Makes the key and the HTTPS client.
+    /// Makes the key and the HTTPS client. `kept` is a refresh token from an earlier session;
+    /// with `keep`, every refresh token Entra issues is reported.
     ///
     /// # Errors
     ///
     /// The host is an IP address, or the key or the HTTPS client could not be made.
-    pub(super) async fn new(params: &ConnectParams) -> anyhow::Result<Self> {
+    pub(super) async fn new(
+        params: &ConnectParams,
+        kept: Option<&Password>,
+        keep: bool,
+    ) -> anyhow::Result<Self> {
         let name = computer_name(&params.host).with_context(|| {
             format!(
                 "Microsoft Entra ID sign-in needs the remote computer's name, not the address {}",
@@ -163,7 +168,7 @@ impl Entra {
             .filter(|user| user.contains('@'))
             .map(str::to_owned);
         // A kept sign-in starts as an expired token, so the first connection renews it.
-        let token = params.entra_refresh_token.as_ref().map(|kept| Token {
+        let token = kept.map(|kept| Token {
             access: Zeroizing::default(),
             expires_at: Instant::now(),
             refresh: Some(Zeroizing::new(kept.0.clone())),
@@ -174,7 +179,7 @@ impl Entra {
             resource: format!("{RESOURCE_PREFIX}{name}/user_impersonation"),
             login_hint,
             token,
-            keep: params.keep_entra_sign_in,
+            keep,
         })
     }
 
@@ -852,9 +857,8 @@ mod tests {
     async fn a_kept_sign_in_is_renewed_first() {
         let mut params = ConnectParams::for_tests();
         params.host = "pc-42".into();
-        params.entra_refresh_token = Some(Password("KEPT".into()));
-        params.keep_entra_sign_in = true;
-        let entra = Entra::new(&params).await.unwrap();
+        let kept = Password("KEPT".into());
+        let entra = Entra::new(&params, Some(&kept), true).await.unwrap();
         let token = entra.token.as_ref().unwrap();
         assert!(token.expires_at <= Instant::now(), "not renewed first");
         assert_eq!(token.refresh.as_deref().map(String::as_str), Some("KEPT"));
@@ -865,9 +869,8 @@ mod tests {
     async fn only_a_new_refresh_token_is_reported() {
         let mut params = ConnectParams::for_tests();
         params.host = "pc-42".into();
-        params.entra_refresh_token = Some(Password("OLD".into()));
-        params.keep_entra_sign_in = true;
-        let mut entra = Entra::new(&params).await.unwrap();
+        let kept = Password("OLD".into());
+        let mut entra = Entra::new(&params, Some(&kept), true).await.unwrap();
         let (events, reported) = async_channel::unbounded();
         let token = |refresh: &str| Token {
             access: Zeroizing::new("TOKEN".to_owned()),
@@ -888,7 +891,7 @@ mod tests {
     async fn the_assertion_follows_the_spec() {
         let mut params = ConnectParams::for_tests();
         params.host = "pc-42.corp.example.com".into();
-        let mut entra = Entra::new(&params).await.unwrap();
+        let mut entra = Entra::new(&params, None, false).await.unwrap();
         assert_eq!(
             entra.resource,
             "ms-device-service://termsrv.wvd.microsoft.com/name/pc-42/user_impersonation"
@@ -921,7 +924,7 @@ mod tests {
     async fn entra_nonce_from_microsoft() {
         let mut params = ConnectParams::for_tests();
         params.host = "pc".into();
-        let entra = Entra::new(&params).await.unwrap();
+        let entra = Entra::new(&params, None, false).await.unwrap();
         assert!(!entra.nonce().await.unwrap().is_empty());
     }
 }

@@ -156,10 +156,14 @@ async fn connect_inner(
     events: &async_channel::Sender<SessionEvent>,
 ) -> anyhow::Result<Outcome> {
     // The browser sign-in can take minutes, so it comes before the connection, not during it.
-    let entra = if params.authentication == Authentication::Entra {
+    let entra = if let Authentication::Entra {
+        refresh_token,
+        keep,
+    } = &params.authentication
+    {
         let entra = match entra {
             Some(entra) => entra,
-            None => entra.insert(Entra::new(params).await?),
+            None => entra.insert(Entra::new(params, refresh_token.as_ref(), *keep).await?),
         };
         match entra.sign_in(events).await? {
             SignedIn::Yes => Some(&*entra),
@@ -369,7 +373,7 @@ async fn handshake(
         local_addr,
     )
     .with_static_channel(drdynvc);
-    if params.authentication == Authentication::Entra {
+    if params.authentication.is_entra() {
         connector = connector.with_entra_auth();
     }
     if let Some(cookie) = auto_reconnect_cookie {

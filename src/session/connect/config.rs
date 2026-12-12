@@ -103,14 +103,20 @@ pub(super) fn build_config(
     audio: bool,
     microphone: bool,
 ) -> ironrdp::connector::Config {
-    let authentication = params.authentication;
-    let login_screen = authentication == Authentication::LoginScreen;
-    // With Entra the password is empty: the token signs in, and the user name only goes into the
-    // Client Info.
-    let (username, password) = if login_screen {
-        (String::new(), String::new())
-    } else {
-        (params.username.clone(), params.password.0.clone())
+    let with_password = matches!(params.authentication, Authentication::Password(_));
+    let (username, password, domain) = match &params.authentication {
+        Authentication::Password(password) => (
+            params.username.clone(),
+            password.0.clone(),
+            params.domain.clone(),
+        ),
+        Authentication::LoginScreen => (String::new(), String::new(), None),
+        // The token signs in; the user name only goes into the Client Info.
+        Authentication::Entra { .. } => (
+            params.username.clone(),
+            String::new(),
+            params.domain.clone(),
+        ),
     };
     // 100..=500 percent counts as a real scale factor; anything else means "unspecified".
     let scale_factor = plan.map_or(params.scale_factor, MonitorPlan::scale);
@@ -140,15 +146,11 @@ pub(super) fn build_config(
 
     ironrdp::connector::Config {
         credentials: Credentials::UsernamePassword { username, password },
-        domain: if login_screen {
-            None
-        } else {
-            params.domain.clone()
-        },
+        domain,
         // Password: NLA (CredSSP over TLS). Login screen: TLS only. Entra: the connector's
         // `with_entra_auth` asks for RDS AAD only, whatever these say.
         enable_tls: true,
-        enable_credssp: authentication == Authentication::Password,
+        enable_credssp: with_password,
         enable_standard_rdp_security: false,
         keyboard_type: keyboard.kind,
         keyboard_subtype: keyboard.subtype,
@@ -171,7 +173,7 @@ pub(super) fn build_config(
         platform: MajorPlatformType::UNIX,
         enable_server_pointer: true,
         request_data: None,
-        autologon: authentication == Authentication::Password,
+        autologon: with_password,
         enable_audio_playback: false,
         // INFO_AUDIOCAPTURE: the server may open AUDIO_INPUT.
         enable_audio_capture: microphone,

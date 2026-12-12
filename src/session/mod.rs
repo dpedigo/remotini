@@ -57,15 +57,8 @@ pub struct ConnectParams {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub password: Password,
     pub domain: Option<String>,
     pub authentication: Authentication,
-    /// With [`Authentication::Entra`]: a refresh token kept from an earlier session, renewed
-    /// instead of signing in in the browser.
-    pub entra_refresh_token: Option<Password>,
-    /// With [`Authentication::Entra`]: report each refresh token Entra issues
-    /// ([`SessionEvent::EntraSignInKept`]), so the sign-in can be kept.
-    pub keep_entra_sign_in: bool,
     /// Initial desktop size in physical pixels.
     pub desktop_size: (u16, u16),
     /// Desktop scale factor in percent (100 = no scaling).
@@ -107,11 +100,8 @@ impl ConnectParams {
             host: "h".into(),
             port: 3389,
             username: "u".into(),
-            password: Password("p".into()),
             domain: None,
-            authentication: Authentication::Password,
-            entra_refresh_token: None,
-            keep_entra_sign_in: false,
+            authentication: Authentication::Password(Password("p".into())),
             desktop_size: (1280, 720),
             scale_factor: 100,
             clipboard: false,
@@ -130,16 +120,29 @@ impl ConnectParams {
 }
 
 /// How the session signs in on the remote computer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authentication {
-    /// Network level authentication (CredSSP) with the user name and password.
-    Password,
+    /// Network level authentication (CredSSP) with the user name and this password.
+    Password(Password),
     /// TLS only (no NLA) and empty credentials, so the server shows its own login screen.
     LoginScreen,
     /// Microsoft Entra ID (RDS AAD): signing in in the browser, asked for with
-    /// [`SessionEvent::EntraSignIn`]. The user name, if it is a UPN, suggests the account; the
-    /// password is not used.
-    Entra,
+    /// [`SessionEvent::EntraSignIn`]. The user name, if it is a UPN, suggests the account.
+    Entra {
+        /// A refresh token kept from an earlier session, renewed instead of signing in in the
+        /// browser.
+        refresh_token: Option<Password>,
+        /// Report each refresh token Entra issues ([`SessionEvent::EntraSignInKept`]), so the
+        /// sign-in can be kept.
+        keep: bool,
+    },
+}
+
+impl Authentication {
+    /// Whether this is [`Authentication::Entra`].
+    pub fn is_entra(&self) -> bool {
+        matches!(self, Self::Entra { .. })
+    }
 }
 
 /// Which visual effects the remote session uses (the "Visual effects" setting).
@@ -438,8 +441,8 @@ pub enum SessionEvent {
         /// Closes when the session no longer waits for this answer: close the dialog then.
         settled: async_channel::Receiver<()>,
     },
-    /// Entra issued a refresh token, which keeps the sign-in for a later session. Sent only with
-    /// [`ConnectParams::keep_entra_sign_in`], after every browser sign-in and renewal: Entra
+    /// Entra issued a refresh token, which keeps the sign-in for a later session. Sent only when
+    /// [`Authentication::Entra`] has `keep` set, after every browser sign-in and renewal: Entra
     /// replaces the refresh token each time.
     EntraSignInKept {
         refresh_token: Password,

@@ -57,7 +57,7 @@ pub fn open(
 ) -> std::io::Result<()> {
     let host = params.host.clone();
     let initial_monitors = params.monitors.clone();
-    let login_screen = params.authentication == Authentication::LoginScreen;
+    let login_screen = matches!(params.authentication, Authentication::LoginScreen);
     let capture = PerKind::new(|kind| {
         let device = match kind {
             DeviceKind::Microphone => &params.microphone,
