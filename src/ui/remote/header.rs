@@ -348,6 +348,7 @@ fn fullscreen_button(icon: &str, tooltip: &str, action: &str) -> gtk::Button {
         .build()
 }
 
+#[derive(Clone, Copy)]
 enum Side {
     Start,
     End,

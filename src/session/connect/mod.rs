@@ -45,7 +45,7 @@ use super::graphics::pipeline;
 use super::graphics::stats::PipelineCounters;
 use super::layout::MonitorPlan;
 use super::reconnect::{Carryover, net_error};
-use super::{Authentication, ConnectParams, SessionCommand, SessionEvent};
+use super::{Authentication, ConnectParams, SessionCommand, SessionEnd, SessionEvent};
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(10);
 const PER_ADDRESS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -95,12 +95,10 @@ pub(super) struct Connected {
 
 pub(super) enum Outcome {
     Connected(Box<Connected>),
-    /// The user disconnected while connecting; everything was dropped.
-    Aborted,
-    /// The user declined the server certificate; nothing was sent beyond the TLS handshake.
-    CertificateRejected,
-    /// The user cancelled the Microsoft Entra ID sign-in; nothing was sent.
-    SignInCancelled,
+    /// The session ended before connecting, by the user's choice: a disconnect (everything was
+    /// dropped), a declined certificate (nothing was sent beyond the TLS handshake) or a cancelled
+    /// Microsoft Entra ID sign-in (nothing was sent).
+    Ended(SessionEnd),
 }
 
 /// Connects, but gives up immediately (dropping the socket) if the UI asks to disconnect meanwhile.
@@ -138,7 +136,7 @@ pub(super) async fn connect(
             command = commands.recv() => match command {
                 None | Some(SessionCommand::Disconnect) => {
                     tracing::info!("disconnect requested while connecting");
-                    return Ok(Outcome::Aborted);
+                    return Ok(Outcome::Ended(SessionEnd::Disconnected));
                 }
                 Some(command) => {
                     desired.absorb(&command);
@@ -165,7 +163,7 @@ async fn connect_inner(
         };
         match entra.sign_in(events).await? {
             SignedIn::Yes => Some(&*entra),
-            SignedIn::Cancelled => return Ok(Outcome::SignInCancelled),
+            SignedIn::Cancelled => return Ok(Outcome::Ended(SessionEnd::SignInCancelled)),
         }
     } else {
         None
@@ -431,7 +429,7 @@ async fn handshake(
     .await?
     {
         Trust::Trusted { prompted } => prompted,
-        Trust::Rejected => return Ok(Outcome::CertificateRejected),
+        Trust::Rejected => return Ok(Outcome::Ended(SessionEnd::CertificateRejected)),
     };
 
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&certificate)

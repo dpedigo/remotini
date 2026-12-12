@@ -46,14 +46,12 @@ use super::reconnect::{
     Absorbed, Carryover, Desired, SessionLocked, Wanted, net_error, sleep_until,
 };
 use super::resize::{Request, Resizer};
-use super::{PointerShape, Rect, SessionCommand, SessionEvent, SharedFrame};
+use super::{PointerShape, Rect, SessionCommand, SessionEnd, SessionEvent, SharedFrame};
 
 type Reader = TokioFramed<ReadHalf<Stream>>;
 type Writer = TokioFramed<WriteHalf<Stream>>;
 type Commands = UnboundedReceiver<SessionCommand>;
 
-/// The reason reported for a disconnect the user asked for.
-pub(super) const CLOSED_REASON: &str = "Disconnected";
 const REDIRECT_UNSUPPORTED: &str =
     "The server asked to redirect the connection, which is not supported yet";
 
@@ -68,7 +66,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// How often clipboard locks and transfers are checked for expiry.
 const CLIPBOARD_HOUSEKEEPING: Duration = Duration::from_secs(5);
 
-/// Runs until the session ends and returns a human-readable reason for a normal end, or the failure.
+/// Runs until the session ends and returns how it ended, or the failure.
 ///
 /// The clipboard queue, the command channel and `carry` are borrowed so a reconnect can reuse them:
 /// the desired layout and visibility are applied once connected and kept up to date with every
@@ -82,7 +80,7 @@ pub(super) async fn run(
     carry: &mut Carryover,
     events: &async_channel::Sender<SessionEvent>,
     frame: &Arc<SharedFrame>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<SessionEnd> {
     let (mut session, mut reader) = Session::new(connected, events, frame, carry);
     session.announce_connected();
     let result = match session.start().await {
@@ -93,7 +91,7 @@ pub(super) async fn run(
     match result {
         Err(error) if session.closing.is_some() => {
             tracing::debug!(error = %format!("{error:#}"), "connection failed while disconnecting");
-            Ok(CLOSED_REASON.to_owned())
+            Ok(SessionEnd::Disconnected)
         }
         other => other,
     }
@@ -115,7 +113,7 @@ enum Flow {
     Continue,
     /// The server sent Deactivate All; run the reactivation sequence before reading anything else.
     Reactivate,
-    End(String),
+    End(SessionEnd),
 }
 
 /// One thing the loop woke up for.
@@ -314,7 +312,7 @@ impl<'a> Session<'a> {
         reader: &mut Reader,
         commands: &mut Commands,
         clipboard: &mut Option<ClipboardQueue>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<SessionEnd> {
         let mut commands_open = true;
         let mut housekeeping = tokio::time::interval(CLIPBOARD_HOUSEKEEPING);
         housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -348,7 +346,7 @@ impl<'a> Session<'a> {
                 () = sleep_until(recheck_at) => Step::DevicesChanged,
                 () = sleep_until(closing_at) => {
                     tracing::info!("server did not acknowledge the disconnect in time; closing");
-                    return Ok(CLOSED_REASON.to_owned());
+                    return Ok(SessionEnd::Disconnected);
                 }
             };
             let flow = match step {
@@ -392,12 +390,12 @@ impl<'a> Session<'a> {
             };
             match flow {
                 Flow::Continue => {}
-                Flow::End(reason) => return Ok(reason),
+                Flow::End(end) => return Ok(end),
                 // After a disconnect request the server may still deactivate; ignore it.
                 Flow::Reactivate if self.closing.is_some() => {}
                 Flow::Reactivate => {
-                    if let Flow::End(reason) = self.reactivate(reader, commands).await? {
-                        return Ok(reason);
+                    if let Flow::End(end) = self.reactivate(reader, commands).await? {
+                        return Ok(end);
                     }
                 }
             }
@@ -414,7 +412,7 @@ impl<'a> Session<'a> {
         let closing = self.closing.is_some();
         let (action, payload) = match pdu {
             Ok(pdu) => pdu,
-            Err(_) if closing => return Ok(Flow::End(CLOSED_REASON.to_owned())),
+            Err(_) if closing => return Ok(Flow::End(SessionEnd::Disconnected)),
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                 // Keep the `io::Error` (with a readable message) so a reconnect can recognise the drop.
                 return Err(net_error(
@@ -453,7 +451,7 @@ impl<'a> Session<'a> {
             }
             Err(error) if closing => {
                 tracing::debug!(%error, "ignoring a protocol error while disconnecting");
-                return Ok(Flow::End(CLOSED_REASON.to_owned()));
+                return Ok(Flow::End(SessionEnd::Disconnected));
             }
             Err(error) => {
                 // IronRDP refuses a Set Error Info code it doesn't know; the server is ending the
@@ -467,9 +465,7 @@ impl<'a> Session<'a> {
                     if code == ERRINFO_SESSION_LOCKED {
                         return Err(anyhow::Error::new(SessionLocked));
                     }
-                    return Ok(Flow::End(format!(
-                        "The remote computer ended the session (code 0x{code:08X})"
-                    )));
+                    return Ok(Flow::End(SessionEnd::ServerEndedWithCode(code)));
                 }
                 // IronRDP's error names the field, not its value: the PDU's start shows what the
                 // server sent. Not for virtual channels, whose data can be the user's clipboard
@@ -643,18 +639,16 @@ impl<'a> Session<'a> {
         Ok(flow)
     }
 
-    fn end_reason(&self, reason: &GracefulDisconnectReason) -> String {
+    fn end_reason(&self, reason: &GracefulDisconnectReason) -> SessionEnd {
         if self.closing.is_some() {
-            return CLOSED_REASON.to_owned();
+            return SessionEnd::Disconnected;
         }
         match reason {
-            GracefulDisconnectReason::UserInitiated => CLOSED_REASON.to_owned(),
-            GracefulDisconnectReason::ServerInitiated => {
-                "The remote computer ended the session".to_owned()
-            }
+            GracefulDisconnectReason::UserInitiated => SessionEnd::Disconnected,
+            GracefulDisconnectReason::ServerInitiated => SessionEnd::ServerEnded(None),
             GracefulDisconnectReason::Other(description) => {
                 tracing::info!(%description, "server ended the session");
-                capitalize(description)
+                SessionEnd::ServerEnded(Some(capitalize(description)))
             }
         }
     }

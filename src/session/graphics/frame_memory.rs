@@ -490,31 +490,29 @@ struct GbmApi {
 
 impl GbmApi {
     fn load() -> Result<Self, String> {
-        // SAFETY: libgbm's initializers are benign, and every symbol is read with the signature
-        // its header declares.
-        unsafe {
-            let library = libloading::Library::new("libgbm.so.1").map_err(|e| e.to_string())?;
-            macro_rules! symbol {
-                ($name:literal) => {
-                    *library
-                        .get(concat!($name, "\0").as_bytes())
-                        .map_err(|e| e.to_string())?
-                };
-            }
-            Ok(Self {
-                create_device: symbol!("gbm_create_device"),
-                device_destroy: symbol!("gbm_device_destroy"),
-                backend_name: symbol!("gbm_device_get_backend_name"),
-                bo_create: symbol!("gbm_bo_create"),
-                bo_create_with_modifiers2: symbol!("gbm_bo_create_with_modifiers2"),
-                bo_destroy: symbol!("gbm_bo_destroy"),
-                bo_get_fd: symbol!("gbm_bo_get_fd"),
-                bo_get_stride: symbol!("gbm_bo_get_stride"),
-                bo_get_offset: symbol!("gbm_bo_get_offset"),
-                bo_get_modifier: symbol!("gbm_bo_get_modifier"),
-                _library: library,
-            })
+        // SAFETY: libgbm's initializers are benign.
+        let library =
+            unsafe { libloading::Library::new("libgbm.so.1") }.map_err(|e| e.to_string())?;
+        macro_rules! symbol {
+            ($name:literal) => {
+                // SAFETY: the symbol is read with the signature libgbm's header declares for it.
+                *unsafe { library.get(concat!($name, "\0").as_bytes()) }
+                    .map_err(|e| e.to_string())?
+            };
         }
+        Ok(Self {
+            create_device: symbol!("gbm_create_device"),
+            device_destroy: symbol!("gbm_device_destroy"),
+            backend_name: symbol!("gbm_device_get_backend_name"),
+            bo_create: symbol!("gbm_bo_create"),
+            bo_create_with_modifiers2: symbol!("gbm_bo_create_with_modifiers2"),
+            bo_destroy: symbol!("gbm_bo_destroy"),
+            bo_get_fd: symbol!("gbm_bo_get_fd"),
+            bo_get_stride: symbol!("gbm_bo_get_stride"),
+            bo_get_offset: symbol!("gbm_bo_get_offset"),
+            bo_get_modifier: symbol!("gbm_bo_get_modifier"),
+            _library: library,
+        })
     }
 }
 

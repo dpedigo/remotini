@@ -429,8 +429,8 @@ mod tests {
     }
 
     /// Encodes a PDU from the remote.
-    fn pdu(pdu: ClipboardPdu<'_>) -> Vec<u8> {
-        ironrdp::core::encode_vec(&pdu).unwrap()
+    fn pdu(pdu: &ClipboardPdu<'_>) -> Vec<u8> {
+        ironrdp::core::encode_vec(pdu).unwrap()
     }
 
     /// A real `Cliprdr` over [`FilesBackend`], past initialization, holding a remote copy with files.
@@ -442,11 +442,11 @@ mod tests {
             ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES,
         );
         cliprdr
-            .process(&pdu(ClipboardPdu::Capabilities(capabilities)))
+            .process(&pdu(&ClipboardPdu::Capabilities(capabilities)))
             .unwrap();
-        cliprdr.process(&pdu(ClipboardPdu::MonitorReady)).unwrap();
+        cliprdr.process(&pdu(&ClipboardPdu::MonitorReady)).unwrap();
         cliprdr
-            .process(&pdu(ClipboardPdu::FormatListResponse(
+            .process(&pdu(&ClipboardPdu::FormatListResponse(
                 FormatListResponse::Ok,
             )))
             .unwrap();
@@ -458,7 +458,7 @@ mod tests {
         ];
         let list = FormatList::new_unicode(&formats, true).unwrap();
         cliprdr
-            .process(&pdu(ClipboardPdu::FormatList(list)))
+            .process(&pdu(&ClipboardPdu::FormatList(list)))
             .unwrap();
         (cliprdr, bridge)
     }
@@ -467,7 +467,7 @@ mod tests {
 
     fn remote_failure(cliprdr: &mut CliprdrClient) {
         let response = ClipboardPdu::FormatDataResponse(FormatDataResponse::new_error());
-        cliprdr.process(&pdu(response)).unwrap();
+        cliprdr.process(&pdu(&response)).unwrap();
     }
 
     #[test]
@@ -584,7 +584,7 @@ mod tests {
     fn a_lock_before_the_acknowledgement_snapshots_the_list_sent() {
         let (first, second) = (source(), source());
         let mut files = LocalFiles::default();
-        files.offer(first.clone());
+        files.offer(first);
         files.acknowledge(true);
         files.lock(0);
         files.offer(second.clone());

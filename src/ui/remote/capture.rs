@@ -445,7 +445,7 @@ mod tests {
         let look_on = look(DeviceKind::Camera, &broken);
         assert!(look_on.mark == Mark::Problem && look_on.tooltip.contains("device missing"));
         // A missing camera is not offered to the remote computer, so nothing asks for it.
-        let unasked = with_activity(broken.clone(), false, false, Some("device missing"));
+        let unasked = with_activity(broken, false, false, Some("device missing"));
         assert_eq!(look(DeviceKind::Camera, &unasked).mark, Mark::Problem);
         let off = CaptureState {
             on: false,

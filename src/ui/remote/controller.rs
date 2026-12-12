@@ -19,7 +19,7 @@ use crate::capture::{DeviceChoice, DeviceKind, KINDS, PerKind};
 use crate::profiles::ShortcutMode;
 use crate::session::{
     self, Authentication, CertificateDecision, CertificateInfo, ConnectParams, MonitorSpec,
-    Password, Rect, SessionCommand, SessionEvent, SessionHandle,
+    Password, Rect, SessionCommand, SessionEnd, SessionEvent, SessionHandle,
 };
 use crate::ui::widgets::Timer;
 
@@ -120,7 +120,6 @@ pub fn open(
         on_connected: RefCell::new(Some(Box::new(on_connected))),
         on_sign_in_kept,
         on_closed: Box::new(on_closed),
-        credentials_rejected: Cell::new(false),
         frame_pending: Cell::new(false),
         stall_check: Timer::default(),
         reported_hidden: Cell::new(false),
@@ -181,8 +180,6 @@ struct Controller {
     on_connected: RefCell<Option<Box<dyn FnOnce()>>>,
     on_sign_in_kept: Option<Box<dyn Fn(Password)>>,
     on_closed: Box<dyn Fn(Closed)>,
-    /// Set when the server rejected the password; passed to `on_closed`.
-    credentials_rejected: Cell<bool>,
     /// `FrameReady` arrived and the frame has not been taken yet.
     frame_pending: Cell<bool>,
     /// The stall check for the pending frame; see `watch_for_stall`.
@@ -573,7 +570,7 @@ impl Controller {
                 self,
                 move || {
                     tracing::warn!("session did not end in time; closing the windows");
-                    controller.finish();
+                    controller.finish(Closed::Done);
                 }
             ),
         );
@@ -582,20 +579,16 @@ impl Controller {
     async fn run_events(self: Rc<Self>, events: async_channel::Receiver<SessionEvent>) {
         while let Ok(event) = events.recv().await {
             match event {
-                SessionEvent::Ended {
-                    reason,
-                    error,
-                    credentials_rejected,
-                } => {
-                    self.credentials_rejected.set(credentials_rejected);
-                    return self.on_ended(&reason, error).await;
-                }
+                SessionEvent::Ended(end) => return self.on_ended(&end).await,
                 other => self.on_event(other),
             }
         }
         // The session thread always sends Ended last, so a bare close means it died.
         tracing::error!("session event channel closed without an Ended event");
-        self.on_ended("The session ended unexpectedly", true).await;
+        self.on_ended(&SessionEnd::Failed(
+            "The session ended unexpectedly".to_owned(),
+        ))
+        .await;
     }
 
     /// Takes the new frame at the next frame clock tick instead of now, so the texture is rebuilt at
@@ -769,7 +762,7 @@ impl Controller {
                     window.show_reconnecting(status, &reason, index == 0);
                 }
             }
-            SessionEvent::Ended { .. } => unreachable!("handled by run_events"),
+            SessionEvent::Ended(_) => unreachable!("handled by run_events"),
         }
     }
 
@@ -858,7 +851,7 @@ impl Controller {
         mine
     }
 
-    async fn on_ended(&self, reason: &str, error: bool) {
+    async fn on_ended(&self, end: &SessionEnd) {
         // The session is gone, so an open question is moot.
         if let Some(dialog) = self.certificate_dialog.take() {
             dialog.force_close();
@@ -871,15 +864,18 @@ impl Controller {
             window.hide_reconnecting();
         }
         // A requested disconnect needs no explanation, and the windows may already be closing.
-        if self.credentials_rejected.get() {
-            tracing::warn!(%reason, "the server rejected the password");
-        } else if error && !self.disconnecting.get() && !self.finished.get() {
-            tracing::error!(%reason, "session ended with an error");
-            dialogs::session_ended(reason, self.primary().map(|w| &w.window)).await;
-        } else {
-            tracing::info!(%reason, error, "session ended");
+        match end {
+            SessionEnd::CredentialsRejected(reason) => {
+                tracing::warn!(%reason, "the server rejected the password");
+                return self.finish(Closed::CredentialsRejected);
+            }
+            SessionEnd::Failed(reason) if !self.disconnecting.get() && !self.finished.get() => {
+                tracing::error!(%reason, "session ended with an error");
+                dialogs::session_ended(reason, self.primary().map(|w| &w.window)).await;
+            }
+            end => tracing::info!(?end, "session ended"),
         }
-        self.finish();
+        self.finish(Closed::Done);
     }
 
     /// The first window: it shows the connecting and reconnected toasts, and parents dialogs.
@@ -899,8 +895,8 @@ impl Controller {
         }
     }
 
-    /// Closes the windows and hands control back, exactly once.
-    fn finish(&self) {
+    /// Closes the windows and hands control back as `closed`, exactly once.
+    fn finish(&self, closed: Closed) {
         if self.finished.replace(true) {
             return;
         }
@@ -912,10 +908,6 @@ impl Controller {
         for window in &self.windows {
             window.window.destroy();
         }
-        (self.on_closed)(if self.credentials_rejected.get() {
-            Closed::CredentialsRejected
-        } else {
-            Closed::Done
-        });
+        (self.on_closed)(closed);
     }
 }

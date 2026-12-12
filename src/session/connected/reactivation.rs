@@ -11,10 +11,10 @@ use ironrdp::session::ActiveStageOutput;
 use tokio::time::Instant;
 
 use super::output::OutputState;
-use super::{CLOSED_REASON, Commands, Desktop, Flow, REDIRECT_UNSUPPORTED, Reader, Session};
-use crate::session::SessionCommand;
+use super::{Commands, Desktop, Flow, REDIRECT_UNSUPPORTED, Reader, Session};
 use crate::session::reconnect::Absorbed;
 use crate::session::reconnect::net_error;
+use crate::session::{SessionCommand, SessionEnd};
 
 /// How long the server gets to complete a deactivation-reactivation sequence.
 const REACTIVATION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -52,7 +52,7 @@ impl Session<'_> {
                     command = commands.recv() => match command {
                         None | Some(SessionCommand::Disconnect) => {
                             tracing::info!("disconnect requested during reactivation");
-                            return Ok(Flow::End(CLOSED_REASON.to_owned()));
+                            return Ok(Flow::End(SessionEnd::Disconnected));
                         }
                         Some(command) => match desired.absorb(&command) {
                             Absorbed::Layout(request) => latest_request = Some(request),
@@ -94,8 +94,8 @@ impl Session<'_> {
         }
         for command in deferred {
             // Only input commands are deferred; sending input yields no Deactivate All.
-            if let Flow::End(reason) = self.on_command(command).await? {
-                return Ok(Flow::End(reason));
+            if let Flow::End(end) = self.on_command(command).await? {
+                return Ok(Flow::End(end));
             }
         }
         Ok(Flow::Continue)

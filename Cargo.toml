@@ -96,6 +96,10 @@ todo = "warn"
 unimplemented = "warn"
 semicolon_if_nothing_returned = "warn"
 uninlined_format_args = "warn"
+redundant_clone = "warn"
+needless_pass_by_value = "warn"
+unwrap_used = "warn"
+allow_attributes = "warn"
 
 [profile.release]
 lto = "thin"

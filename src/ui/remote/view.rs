@@ -238,14 +238,14 @@ pub fn pointer_cursor(shape: &PointerShape) -> Option<gdk::Cursor> {
         width * 4,
     );
     let hotspot = (i32::from(shape.hotspot_x), i32::from(shape.hotspot_y));
-    Some(scaled_cursor(texture, hotspot))
+    Some(scaled_cursor(&texture, hotspot))
 }
 
 /// Builds a cursor whose logical size is the bitmap size divided by the scale of the surface it is
 /// shown on, asked for each time GTK needs the cursor, so it stays right after a move to a monitor
 /// with another scale. The remote desktop has that scale too (the layout follows the window).
-fn scaled_cursor(texture: gdk::MemoryTexture, hotspot: (i32, i32)) -> gdk::Cursor {
-    let fallback = gdk::Cursor::from_texture(&texture, hotspot.0, hotspot.1, None);
+fn scaled_cursor(texture: &gdk::MemoryTexture, hotspot: (i32, i32)) -> gdk::Cursor {
+    let fallback = gdk::Cursor::from_texture(texture, hotspot.0, hotspot.1, None);
     let callback_texture = texture.clone().upcast::<gdk::Texture>();
     gdk::Cursor::from_callback(
         move |_cursor, _size, scale, width, height, hotspot_x, hotspot_y| {

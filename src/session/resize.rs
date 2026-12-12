@@ -210,9 +210,9 @@ impl Resizer {
 mod tests {
     use super::*;
 
-    fn size(request: Request) -> Size {
+    fn size(request: &Request) -> Size {
         match request {
-            Request::Single(size) => size,
+            Request::Single(size) => *size,
             Request::Monitors(_) => panic!("expected a single-monitor request"),
         }
     }
@@ -260,7 +260,7 @@ mod tests {
         let req = r
             .take_due(t0 + Duration::from_millis(450), (800, 600))
             .unwrap();
-        let req = size(req);
+        let req = size(&req);
         assert_eq!((req.width, req.height), (1000, 701));
     }
 
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(r.deadline(), Some(t1 + IN_FLIGHT_TIMEOUT));
         r.reactivated(t1 + Duration::from_secs(1));
         let t2 = t1 + Duration::from_secs(2);
-        assert_eq!(size(r.take_due(t2, (1000, 700)).unwrap()).width, 1200);
+        assert_eq!(size(&r.take_due(t2, (1000, 700)).unwrap()).width, 1200);
     }
 
     #[test]
@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(r.take_due(t2, (800, 600)), None);
         r.request(t2, Request::single(900, 700, 100));
         assert_eq!(
-            size(r.take_due(t2 + DEBOUNCE, (800, 600)).unwrap()).width,
+            size(&r.take_due(t2 + DEBOUNCE, (800, 600)).unwrap()).width,
             900
         );
     }
@@ -324,11 +324,7 @@ mod tests {
         r.request(t0, Request::single(800, 600, 200));
         let t1 = t0 + DEBOUNCE;
         let req = r.take_due(t1, (800, 600)).unwrap();
-        assert_eq!(
-            size(req.clone()).scale,
-            200,
-            "same size, new scale is still sent"
-        );
+        assert_eq!(size(&req).scale, 200, "same size, new scale is still sent");
         r.sent(t1, req);
         r.reactivated(t1);
         r.request(t1, Request::single(800, 600, 200));
@@ -355,7 +351,7 @@ mod tests {
         let sent = resizer
             .take_due(later, (1280, 720))
             .expect("parked request is due");
-        let sent = size(sent);
+        let sent = size(&sent);
         assert_eq!((sent.width, sent.height), (1920, 1080));
     }
 

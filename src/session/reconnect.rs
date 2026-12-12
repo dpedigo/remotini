@@ -1,10 +1,12 @@
 //! Automatic reconnect: which failures are worth retrying, the backoff, and what a new connection
 //! inherits from the one that dropped.
 //!
-//! The decisions here are pure so they can be unit tested; `run_session` in `mod.rs` does the looping.
+//! The decisions here are pure so they can be unit tested: [`Reconnector`] decides what follows a
+//! connection that ended or failed, and `run_session` in `mod.rs` does the waiting and connecting.
 
 use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
 use std::io;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -12,10 +14,12 @@ use tokio::time::Instant;
 
 use super::devices::CaptureWish;
 use super::entra::Entra;
+use super::graphics::fallback::{self, GraphicsHealth, Recovery};
 use super::layout;
 use super::resize::Request;
 use super::{
-    ConnectParams, DeviceChoice, DeviceKind, MonitorSpec, ReconnectStatus, SessionCommand,
+    ConnectParams, DeviceChoice, DeviceKind, MonitorSpec, Reconnect, ReconnectStatus,
+    SessionCommand, SessionEnd,
 };
 use crate::capture::PerKind;
 
@@ -117,7 +121,7 @@ impl std::error::Error for SessionLocked {}
 /// Whether a session that lasted `uptime` ended the outage before it. A server that accepts the
 /// connection and drops it again at once must not, or the backoff would never grow and the time
 /// limit would never run out.
-pub(super) fn is_healthy(uptime: Duration) -> bool {
+fn is_healthy(uptime: Duration) -> bool {
     uptime >= HEALTHY_UPTIME
 }
 
@@ -125,14 +129,14 @@ pub(super) fn is_healthy(uptime: Duration) -> bool {
 /// healthy. It counts the attempts for the backoff and ends at a deadline, pushed back by any time
 /// spent without a network. A locked outage ([`SessionLocked`]) waits for the user from the start.
 #[derive(Debug)]
-pub(super) struct Outage {
+struct Outage {
     deadline: Instant,
     attempts: u32,
     locked: bool,
 }
 
 impl Outage {
-    pub(super) fn new(now: Instant, limit: Duration) -> Self {
+    fn new(now: Instant, limit: Duration) -> Self {
         Self {
             deadline: now + limit,
             attempts: 0,
@@ -142,7 +146,7 @@ impl Outage {
 
     /// Counts the next attempt and returns how long to wait before it, or `None` once the time
     /// limit has run out or the outage is locked.
-    pub(super) fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+    fn next_delay(&mut self, now: Instant) -> Option<Duration> {
         if self.locked || now >= self.deadline {
             return None;
         }
@@ -152,12 +156,12 @@ impl Outage {
 
     /// The remote session locked: no more attempts until the user asks for one, which starts a new
     /// outage.
-    pub(super) fn lock(&mut self) {
+    fn lock(&mut self) {
         self.locked = true;
     }
 
     /// What the session shows while it waits for the user.
-    pub(super) fn stopped_status(&self) -> ReconnectStatus {
+    fn stopped_status(&self) -> ReconnectStatus {
         if self.locked {
             ReconnectStatus::Locked
         } else {
@@ -166,8 +170,190 @@ impl Outage {
     }
 
     /// Time spent without a network doesn't count against the limit.
-    pub(super) fn extend(&mut self, offline: Duration) {
+    fn extend(&mut self, offline: Duration) {
         self.deadline += offline;
+    }
+}
+
+/// What the session does before its next connection.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Next {
+    /// Connect now. `reason` says why a connection starts again at once (after a graphics pipeline
+    /// failure); `None` for the first connection.
+    Connect { reason: Option<String> },
+    /// Wait, then connect: `reason` is why the connection was lost or the last attempt failed.
+    /// `delay` is the backoff; `None` waits for the user, announced as `stopped`.
+    Wait {
+        reason: String,
+        delay: Option<Duration>,
+        stopped: ReconnectStatus,
+    },
+}
+
+/// Why the next connection replaces an earlier one.
+#[derive(Debug)]
+enum Pending {
+    /// A graphics pipeline failure: connect again at once, for this reason.
+    Refresh(&'static str),
+    /// The connection was lost or the last attempt failed, for this reason: wait first.
+    Lost(String),
+}
+
+/// What follows each connection of a session: another one at once, one after a wait, or the end.
+///
+/// The first connection failing is reported as it is. After a session was established, a transport
+/// failure (see [`is_network_drop`]) starts an [`Outage`]: attempts with a growing delay until the
+/// configured time runs out. The outage ends only once a reconnected session stayed up for a
+/// while, so a server that accepts and drops at once still runs out of time. Then, or at once with
+/// reconnecting off, the session stops trying and waits for the user, which starts a new outage. A
+/// session that locked ([`SessionLocked`]) waits so at once: reconnecting by itself would undo the
+/// lock.
+///
+/// A graphics pipeline failure (see [`fallback`]) gets a new connection at once; a second one within
+/// ten minutes gets one with classic graphics, which the session then keeps.
+#[derive(Debug)]
+pub(super) struct Reconnector {
+    policy: Reconnect,
+    /// Why the next connection replaces an earlier one: set when a connection ends or an attempt
+    /// fails, taken by `next`.
+    pending: Option<Pending>,
+    outage: Option<Outage>,
+    /// The last [`Next::Wait`] waited for the user: the retry that ends it starts a new outage.
+    stopped: bool,
+    /// Turned off for the rest of the session once it failed repeatedly.
+    graphics_pipeline: bool,
+    graphics_health: GraphicsHealth,
+    /// A session was established, so failed attempts on the network are retried.
+    established: bool,
+}
+
+impl Reconnector {
+    pub(super) fn new(policy: Reconnect, graphics_pipeline: bool) -> Self {
+        Self {
+            policy,
+            pending: None,
+            outage: None,
+            stopped: false,
+            graphics_pipeline,
+            graphics_health: GraphicsHealth::default(),
+            established: false,
+        }
+    }
+
+    /// Whether the next connection offers the graphics pipeline.
+    pub(super) fn graphics_pipeline(&self) -> bool {
+        self.graphics_pipeline
+    }
+
+    /// The current outage, starting one at `now` if there is none.
+    fn outage(&mut self, now: Instant) -> &mut Outage {
+        let limit = self.policy.limit();
+        self.outage.get_or_insert_with(|| Outage::new(now, limit))
+    }
+
+    /// What to do before the next connection, counting an attempt of the outage if it waits.
+    pub(super) fn next(&mut self, now: Instant) -> Next {
+        let reason = match self.pending.take() {
+            None => return Next::Connect { reason: None },
+            Some(Pending::Refresh(reason)) => {
+                return Next::Connect {
+                    reason: Some(reason.to_owned()),
+                };
+            }
+            Some(Pending::Lost(reason)) => reason,
+        };
+        let enabled = self.policy.enabled;
+        let outage = self.outage(now);
+        let delay = if enabled {
+            outage.next_delay(now)
+        } else {
+            None
+        };
+        let stopped = outage.stopped_status();
+        self.stopped = delay.is_none();
+        match delay {
+            Some(delay) => tracing::info!(?delay, %reason, "reconnecting"),
+            None if stopped == ReconnectStatus::Locked => {
+                tracing::info!("the remote session locked; reconnecting when asked");
+            }
+            None if enabled => tracing::warn!(%reason, "giving up on reconnecting until asked"),
+            None => tracing::info!(%reason, "connection lost; reconnecting is off"),
+        }
+        Next::Wait {
+            reason,
+            delay,
+            stopped,
+        }
+    }
+
+    /// The wait of [`Next::Wait`] ended in a retry, `offline` of it without a network. A retry
+    /// the user asked for after the session stopped trying starts a new outage with the full time;
+    /// otherwise time offline doesn't count against the limit.
+    pub(super) fn waited(&mut self, offline: Duration, now: Instant) {
+        if self.stopped {
+            self.outage = None;
+            self.outage(now);
+        } else if let Some(outage) = &mut self.outage {
+            outage.extend(offline);
+        }
+    }
+
+    /// A connection attempt failed with `error`. A reconnect that failed on the network is tried
+    /// again; any other failure ends the session, the first connection's included.
+    pub(super) fn attempt_failed(&mut self, error: anyhow::Error) -> ControlFlow<anyhow::Error> {
+        if !self.established || !is_network_drop(&error) {
+            return ControlFlow::Break(error);
+        }
+        let reason = format!("{error:#}");
+        tracing::warn!(%reason, "reconnect attempt failed");
+        self.pending = Some(Pending::Lost(reason));
+        ControlFlow::Continue(())
+    }
+
+    /// A connected session ended with `result` after `uptime`. A graphics pipeline failure, a
+    /// network drop and a locked session lead to another connection; anything else is the end.
+    pub(super) fn session_ended(
+        &mut self,
+        result: anyhow::Result<SessionEnd>,
+        uptime: Duration,
+        now: Instant,
+    ) -> ControlFlow<anyhow::Result<SessionEnd>> {
+        self.established = true;
+        if is_healthy(uptime) {
+            self.outage = None;
+        }
+        let error = match result {
+            Ok(end) => return ControlFlow::Break(Ok(end)),
+            Err(error) => error,
+        };
+        let pending = if fallback::is_graphics_failure(&error) {
+            let reason = format!("{error:#}");
+            match self.graphics_health.on_failure(now) {
+                Recovery::Refresh => {
+                    tracing::warn!(%reason, "graphics pipeline failed; connecting again");
+                    Pending::Refresh("Refreshing the picture after a graphics error")
+                }
+                Recovery::FallBack => {
+                    tracing::warn!(
+                        %reason,
+                        "graphics pipeline failed again; switching to classic graphics for this session"
+                    );
+                    self.graphics_pipeline = false;
+                    Pending::Refresh("Switching to classic graphics after repeated graphics errors")
+                }
+            }
+        } else if is_network_drop(&error) {
+            let reason = format!("{error:#}");
+            tracing::warn!(%reason, "connection lost");
+            Pending::Lost(reason)
+        } else if error.is::<SessionLocked>() {
+            self.outage(now).lock();
+            Pending::Lost("Reconnect to sign in again.".to_owned())
+        } else {
+            return ControlFlow::Break(Err(error));
+        };
+        self.pending = Some(pending);
+        ControlFlow::Continue(())
     }
 }
 
@@ -535,6 +721,168 @@ mod tests {
         outage.lock();
         assert_eq!(outage.next_delay(start), None);
         assert_eq!(outage.stopped_status(), ReconnectStatus::Locked);
+    }
+
+    const POLICY: Reconnect = Reconnect {
+        enabled: true,
+        minutes: 1,
+    };
+
+    fn dropped() -> anyhow::Error {
+        io_error(io::ErrorKind::ConnectionReset)
+    }
+
+    fn graphics_failed() -> anyhow::Error {
+        anyhow::Error::new(fallback::GraphicsFailed("decode".to_owned()))
+    }
+
+    /// A reconnector whose first session was established and ended after a while with `error`.
+    fn ended_with(policy: Reconnect, error: anyhow::Error, now: Instant) -> Reconnector {
+        let mut reconnector = Reconnector::new(policy, true);
+        reconnector.next(now);
+        assert!(ends_again(&mut reconnector, error, HEALTHY_UPTIME, now));
+        reconnector
+    }
+
+    /// Whether a session that failed with `error` after `uptime` leads to another connection.
+    fn ends_again(
+        reconnector: &mut Reconnector,
+        error: anyhow::Error,
+        uptime: Duration,
+        now: Instant,
+    ) -> bool {
+        reconnector
+            .session_ended(Err(error), uptime, now)
+            .is_continue()
+    }
+
+    /// The delay and status of the wait `next` asks for; panics on a connect.
+    fn wait(reconnector: &mut Reconnector, now: Instant) -> (Option<Duration>, ReconnectStatus) {
+        match reconnector.next(now) {
+            Next::Wait { delay, stopped, .. } => (delay, stopped),
+            next @ Next::Connect { .. } => panic!("expected a wait, got {next:?}"),
+        }
+    }
+
+    #[test]
+    fn the_first_connection_failing_ends_the_session() {
+        let mut reconnector = Reconnector::new(POLICY, true);
+        assert_eq!(
+            reconnector.next(Instant::now()),
+            Next::Connect { reason: None }
+        );
+        assert!(reconnector.attempt_failed(dropped()).is_break());
+    }
+
+    #[test]
+    fn a_normal_end_or_a_final_failure_ends_the_session() {
+        let mut reconnector = Reconnector::new(POLICY, true);
+        let now = Instant::now();
+        let ended = reconnector.session_ended(Ok(SessionEnd::Disconnected), Duration::ZERO, now);
+        assert!(matches!(
+            ended,
+            ControlFlow::Break(Ok(SessionEnd::Disconnected))
+        ));
+        let failed = reconnector.session_ended(Err(anyhow::anyhow!("bad")), Duration::ZERO, now);
+        assert!(matches!(failed, ControlFlow::Break(Err(_))));
+    }
+
+    #[test]
+    fn a_dropped_connection_backs_off_and_retries_network_failures() {
+        let now = Instant::now();
+        let mut reconnector = ended_with(POLICY, dropped(), now);
+        assert_eq!(
+            wait(&mut reconnector, now),
+            (Some(backoff(1)), ReconnectStatus::Stopped)
+        );
+        reconnector.waited(Duration::ZERO, now);
+        assert!(reconnector.attempt_failed(dropped()).is_continue());
+        assert_eq!(wait(&mut reconnector, now).0, Some(backoff(2)));
+        // A reconnect that fails for another reason is final.
+        assert!(
+            reconnector
+                .attempt_failed(anyhow::anyhow!("refused"))
+                .is_break()
+        );
+    }
+
+    #[test]
+    fn the_outage_ends_only_after_a_healthy_session() {
+        let now = Instant::now();
+        let mut reconnector = ended_with(POLICY, dropped(), now);
+        assert_eq!(wait(&mut reconnector, now).0, Some(backoff(1)));
+        // Dropped again at once: the backoff keeps growing.
+        assert!(ends_again(
+            &mut reconnector,
+            dropped(),
+            Duration::from_secs(1),
+            now
+        ));
+        assert_eq!(wait(&mut reconnector, now).0, Some(backoff(2)));
+        assert!(ends_again(&mut reconnector, dropped(), HEALTHY_UPTIME, now));
+        assert_eq!(wait(&mut reconnector, now).0, Some(backoff(1)));
+    }
+
+    #[test]
+    fn after_the_time_runs_out_a_retry_starts_a_new_outage() {
+        let start = Instant::now();
+        let mut reconnector = ended_with(POLICY, dropped(), start);
+        wait(&mut reconnector, start);
+        assert!(reconnector.attempt_failed(dropped()).is_continue());
+        let late = start + POLICY.limit();
+        assert_eq!(
+            wait(&mut reconnector, late),
+            (None, ReconnectStatus::Stopped)
+        );
+        reconnector.waited(Duration::ZERO, late);
+        assert!(reconnector.attempt_failed(dropped()).is_continue());
+        assert_eq!(wait(&mut reconnector, late).0, Some(backoff(1)));
+    }
+
+    #[test]
+    fn with_reconnecting_off_a_drop_waits_for_the_user() {
+        let policy = Reconnect {
+            enabled: false,
+            ..POLICY
+        };
+        let now = Instant::now();
+        let mut reconnector = ended_with(policy, dropped(), now);
+        assert_eq!(
+            wait(&mut reconnector, now),
+            (None, ReconnectStatus::Stopped)
+        );
+    }
+
+    #[test]
+    fn a_locked_session_waits_for_the_user() {
+        let now = Instant::now();
+        let mut reconnector = ended_with(POLICY, anyhow::Error::new(SessionLocked), now);
+        assert_eq!(wait(&mut reconnector, now), (None, ReconnectStatus::Locked));
+    }
+
+    #[test]
+    fn graphics_failures_refresh_then_fall_back_to_classic_graphics() {
+        let now = Instant::now();
+        let mut reconnector = ended_with(POLICY, graphics_failed(), now);
+        assert!(matches!(
+            reconnector.next(now),
+            Next::Connect { reason: Some(_) }
+        ));
+        assert!(reconnector.graphics_pipeline());
+        // A failed refresh on the network is retried like any reconnect.
+        assert!(reconnector.attempt_failed(dropped()).is_continue());
+        assert_eq!(wait(&mut reconnector, now).0, Some(backoff(1)));
+        assert!(ends_again(
+            &mut reconnector,
+            graphics_failed(),
+            HEALTHY_UPTIME,
+            now
+        ));
+        assert!(matches!(
+            reconnector.next(now),
+            Next::Connect { reason: Some(_) }
+        ));
+        assert!(!reconnector.graphics_pipeline());
     }
 
     #[test]

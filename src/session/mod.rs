@@ -27,14 +27,15 @@ pub use graphics::framebuffer::{FrameDamage, FrameUpdate, Rect, SharedFrame, Tak
 pub use graphics::stats::{Reporter, Timing};
 
 use std::fmt;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ironrdp::input::Operation;
+use tokio::time::Instant;
 
 use self::devices::camera::Camera;
 use self::devices::microphone::Microphone;
-use self::graphics::fallback;
 
 pub use crate::capture::{DeviceChoice, DeviceKind};
 
@@ -450,13 +451,58 @@ pub enum SessionEvent {
     FoldersNotShared {
         names: Vec<String>,
     },
-    /// The session ended. `error` is true when it ended because of a failure;
-    /// `credentials_rejected` when that failure was the server rejecting the user name or password.
-    Ended {
-        reason: String,
-        error: bool,
-        credentials_rejected: bool,
-    },
+    /// The session ended; always the last event.
+    Ended(SessionEnd),
+}
+
+/// How a session ended. Its `Display` is the text to show the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// The user disconnected.
+    Disconnected,
+    /// The user declined the server certificate.
+    CertificateRejected,
+    /// The user cancelled the Microsoft Entra ID sign-in.
+    SignInCancelled,
+    /// The remote computer ended the session, with its reason when it gave one.
+    ServerEnded(Option<String>),
+    /// The remote computer ended the session with a Set Error Info code IronRDP doesn't know.
+    ServerEndedWithCode(u32),
+    /// The server rejected the user name or password; the message says so.
+    CredentialsRejected(String),
+    /// The session failed; the message is the error and its causes.
+    Failed(String),
+}
+
+impl SessionEnd {
+    /// The end of a session that failed with `error`.
+    fn from_error(error: &anyhow::Error) -> Self {
+        let message = format!("{error:#}");
+        if error.chain().any(|cause| cause.is::<CredentialsRejected>()) {
+            Self::CredentialsRejected(message)
+        } else {
+            Self::Failed(message)
+        }
+    }
+}
+
+impl fmt::Display for SessionEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disconnected => f.write_str("Disconnected"),
+            Self::CertificateRejected => f.write_str("Certificate not trusted"),
+            Self::SignInCancelled => f.write_str("Sign-in cancelled"),
+            Self::ServerEnded(None) => f.write_str("The remote computer ended the session"),
+            Self::ServerEnded(Some(reason)) => f.write_str(reason),
+            Self::ServerEndedWithCode(code) => {
+                write!(
+                    f,
+                    "The remote computer ended the session (code 0x{code:08X})"
+                )
+            }
+            Self::CredentialsRejected(message) | Self::Failed(message) => f.write_str(message),
+        }
+    }
 }
 
 /// What the remote computer does with a local microphone or camera.
@@ -563,44 +609,21 @@ fn run_thread(
             frame,
         ))
     }));
-    let (reason, error, credentials_rejected) = match outcome {
-        Ok(Ok(reason)) => (reason, false, false),
-        Ok(Err(error)) => (
-            format!("{error:#}"),
-            true,
-            error.chain().any(|cause| cause.is::<CredentialsRejected>()),
-        ),
-        Err(panic) => (
-            format!(
-                "The session crashed unexpectedly: {}",
-                panic_message(&*panic)
-            ),
-            true,
-            false,
-        ),
+    let end = match outcome {
+        Ok(Ok(end)) => end,
+        Ok(Err(error)) => SessionEnd::from_error(&error),
+        Err(panic) => SessionEnd::Failed(format!(
+            "The session crashed unexpectedly: {}",
+            panic_message(&*panic)
+        )),
     };
-    let _ = events.send_blocking(SessionEvent::Ended {
-        reason,
-        error,
-        credentials_rejected,
-    });
+    let _ = events.send_blocking(SessionEvent::Ended(end));
 }
 
-/// Connects and runs the session, reconnecting after a network drop.
+/// Connects and runs the session, connecting again as [`reconnect::Reconnector`] decides.
 ///
-/// The first connection failing is reported as it is. After a session was established, a transport
-/// failure (see [`reconnect::is_network_drop`]) starts an outage: attempts with a growing delay,
-/// each step announced with [`SessionEvent::Reconnecting`], until the configured time runs out. The
-/// outage ends only once a reconnected session stayed up for a while, so a server that accepts and
-/// drops at once still runs out of time. Then, or at once with reconnecting off, the session stops
-/// trying and waits for [`SessionCommand::RetryNow`] (a new outage) or `Disconnect`. A session
-/// that locked ([`reconnect::SessionLocked`]) waits so at once: reconnecting by itself would undo
-/// the lock.
-///
-/// A graphics pipeline failure (see [`fallback`]) gets a new connection at once; a second one within
-/// ten minutes gets one with classic graphics, which the session then keeps. The clipboard bridge,
-/// audio backend, command channel and [`SharedFrame`] outlive the attempts; the connection-specific
-/// channel processors are created again for each connector.
+/// The clipboard bridge, audio backend, command channel and [`SharedFrame`] outlive the attempts;
+/// the connection-specific channel processors are created again for each connector.
 async fn run_session(
     params: &ConnectParams,
     channels: &connect::Channels<'_>,
@@ -608,48 +631,21 @@ async fn run_session(
     mut commands: tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
     events: &async_channel::Sender<SessionEvent>,
     frame: &Arc<SharedFrame>,
-) -> anyhow::Result<String> {
-    let limit = params.reconnect.limit();
+) -> anyhow::Result<SessionEnd> {
     let mut carry = reconnect::Carryover {
         desired: reconnect::Desired::offering(params.microphone.as_ref(), params.camera.as_ref()),
         ..reconnect::Carryover::default()
     };
-    // Why the connection was lost or the last attempt failed; `Some` while reconnecting.
-    let mut lost: Option<String> = None;
-    let mut outage: Option<reconnect::Outage> = None;
-    // Turned off for the rest of the session once it failed repeatedly.
-    let mut graphics_pipeline = params.graphics_pipeline;
-    let mut graphics_health = fallback::GraphicsHealth::default();
-    // Why the next connection starts at once, after a graphics pipeline failure.
-    let mut refresh: Option<&str> = None;
+    let mut reconnector = reconnect::Reconnector::new(params.reconnect, params.graphics_pipeline);
     loop {
-        let reason = refresh.take().map(str::to_owned).or_else(|| lost.clone());
-        if let Some(reason) = &reason {
-            let announce = |status| {
-                let _ = events.try_send(SessionEvent::Reconnecting {
-                    status,
-                    reason: reason.clone(),
-                });
-            };
-            if lost.is_some() {
-                let now = tokio::time::Instant::now();
-                let current = outage.get_or_insert_with(|| reconnect::Outage::new(now, limit));
-                let delay = if params.reconnect.enabled {
-                    current.next_delay(now)
-                } else {
-                    None
-                };
-                let stopped = current.stopped_status();
-                match delay {
-                    Some(delay) => tracing::info!(?delay, %reason, "reconnecting"),
-                    None if stopped == ReconnectStatus::Locked => {
-                        tracing::info!("the remote session locked; reconnecting when asked");
-                    }
-                    None if params.reconnect.enabled => {
-                        tracing::warn!(%reason, "giving up on reconnecting until asked");
-                    }
-                    None => tracing::info!(%reason, "connection lost; reconnecting is off"),
-                }
+        let reason = match reconnector.next(Instant::now()) {
+            reconnect::Next::Connect { reason } => reason,
+            reconnect::Next::Wait {
+                reason,
+                delay,
+                stopped,
+            } => {
+                let announce = |status| announce_reconnecting(events, status, &reason);
                 match reconnect::wait_to_retry(
                     delay,
                     stopped,
@@ -661,20 +657,17 @@ async fn run_session(
                 {
                     reconnect::Waited::Cancelled => {
                         tracing::info!("disconnect requested while waiting to reconnect");
-                        return Ok(connected::CLOSED_REASON.to_owned());
-                    }
-                    // Asked to try again after stopping: a new outage with the full time.
-                    reconnect::Waited::Retry { .. } if delay.is_none() => {
-                        outage = Some(reconnect::Outage::new(tokio::time::Instant::now(), limit));
+                        return Ok(SessionEnd::Disconnected);
                     }
                     reconnect::Waited::Retry { offline } => {
-                        if let Some(current) = &mut outage {
-                            current.extend(offline);
-                        }
+                        reconnector.waited(offline, Instant::now());
                     }
                 }
+                Some(reason)
             }
-            announce(ReconnectStatus::Connecting);
+        };
+        if let Some(reason) = reason {
+            announce_reconnecting(events, ReconnectStatus::Connecting, &reason);
             // Whatever the old connection had queued does not belong to the new one.
             if let Some(queue) = &mut clipboard_queue {
                 queue.discard_pending();
@@ -685,28 +678,19 @@ async fn run_session(
             .layout
             .as_ref()
             .map_or_else(|| params.clone(), |layout| layout.apply_to(params));
-        attempt_params.graphics_pipeline = graphics_pipeline;
+        attempt_params.graphics_pipeline = reconnector.graphics_pipeline();
         let connected =
             match connect::connect(&attempt_params, channels, &mut commands, events, &mut carry)
                 .await
             {
                 Ok(connect::Outcome::Connected(connected)) => connected,
-                Ok(connect::Outcome::Aborted) => return Ok(connected::CLOSED_REASON.to_owned()),
-                Ok(connect::Outcome::CertificateRejected) => {
-                    return Ok("Certificate not trusted".to_owned());
-                }
-                Ok(connect::Outcome::SignInCancelled) => return Ok("Sign-in cancelled".to_owned()),
-                // Only a failed *re*connect attempt is retried; the first connection reports as
-                // usual.
-                Err(error) if reason.is_some() && reconnect::is_network_drop(&error) => {
-                    let reason = format!("{error:#}");
-                    tracing::warn!(%reason, "reconnect attempt failed");
-                    lost = Some(reason);
-                    continue;
-                }
-                Err(error) => return Err(error),
+                Ok(connect::Outcome::Ended(end)) => return Ok(end),
+                Err(error) => match reconnector.attempt_failed(error) {
+                    ControlFlow::Continue(()) => continue,
+                    ControlFlow::Break(error) => return Err(error),
+                },
             };
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let result = connected::run(
             *connected,
             &mut clipboard_queue,
@@ -716,45 +700,23 @@ async fn run_session(
             frame,
         )
         .await;
-        if reconnect::is_healthy(started.elapsed()) {
-            outage = None;
-        }
-        lost = None;
-        match result {
-            Err(error) if fallback::is_graphics_failure(&error) => {
-                let reason = format!("{error:#}");
-                match graphics_health.on_failure(tokio::time::Instant::now()) {
-                    fallback::Recovery::Refresh => {
-                        tracing::warn!(%reason, "graphics pipeline failed; connecting again");
-                        refresh = Some("Refreshing the picture after a graphics error");
-                    }
-                    fallback::Recovery::FallBack => {
-                        tracing::warn!(
-                            %reason,
-                            "graphics pipeline failed again; switching to classic graphics for this session"
-                        );
-                        graphics_pipeline = false;
-                        refresh =
-                            Some("Switching to classic graphics after repeated graphics errors");
-                    }
-                }
-            }
-            Err(error) if reconnect::is_network_drop(&error) => {
-                let reason = format!("{error:#}");
-                tracing::warn!(%reason, "connection lost");
-                lost = Some(reason);
-            }
-            Err(error) if error.is::<reconnect::SessionLocked>() => {
-                lost = Some("Reconnect to sign in again.".to_owned());
-                outage
-                    .get_or_insert_with(|| {
-                        reconnect::Outage::new(tokio::time::Instant::now(), limit)
-                    })
-                    .lock();
-            }
-            result => return result,
+        if let ControlFlow::Break(end) =
+            reconnector.session_ended(result, started.elapsed(), Instant::now())
+        {
+            return end;
         }
     }
+}
+
+fn announce_reconnecting(
+    events: &async_channel::Sender<SessionEvent>,
+    status: ReconnectStatus,
+    reason: &str,
+) {
+    let _ = events.try_send(SessionEvent::Reconnecting {
+        status,
+        reason: reason.to_owned(),
+    });
 }
 
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
@@ -763,4 +725,39 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
         .copied()
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("unknown error")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_password_is_told_apart_from_other_failures() {
+        let rejected = anyhow::Error::new(CredentialsRejected)
+            .context("The user name or password is incorrect");
+        let end = SessionEnd::from_error(&rejected);
+        assert!(matches!(end, SessionEnd::CredentialsRejected(_)));
+        assert!(
+            end.to_string()
+                .starts_with("The user name or password is incorrect")
+        );
+        let failed = SessionEnd::from_error(&anyhow::anyhow!("boom"));
+        assert_eq!(failed, SessionEnd::Failed("boom".to_owned()));
+    }
+
+    #[test]
+    fn a_server_end_reads_as_a_sentence() {
+        assert_eq!(
+            SessionEnd::ServerEnded(None).to_string(),
+            "The remote computer ended the session"
+        );
+        assert_eq!(
+            SessionEnd::ServerEnded(Some("Idle timeout".to_owned())).to_string(),
+            "Idle timeout"
+        );
+        assert_eq!(
+            SessionEnd::ServerEndedWithCode(0x1C).to_string(),
+            "The remote computer ended the session (code 0x0000001C)"
+        );
+    }
 }
