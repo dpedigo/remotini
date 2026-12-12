@@ -1,5 +1,6 @@
 //! Connecting, and the password: asked for when connecting, and saved in the keyring if the user
-//! asks for that. The form has no password field; it only shows whether one is saved.
+//! asks for that. The form has no password field; it only shows whether one is saved. Signing in
+//! with Microsoft Entra ID needs no password: the session window asks for the browser sign-in.
 
 use std::rc::Rc;
 
@@ -7,12 +8,13 @@ use adw::prelude::*;
 use gtk::glib;
 
 use super::ConnectWindow;
-use crate::profiles::{Saved, SignIn, parse_endpoint, secrets};
+use crate::profiles::secrets::{self, Secret};
+use crate::profiles::{Profile, Saved, SignIn, parse_endpoint};
 use crate::session::Password;
 use crate::ui::keyboard;
 use crate::ui::remote::{self, Closed, SessionPlan};
+use crate::ui::widgets;
 
-const CANCEL: &str = "cancel";
 const CONNECT: &str = "connect";
 
 /// The password prompt's answer.
@@ -32,31 +34,14 @@ async fn ask_password(
     remember: Option<bool>,
 ) -> Option<Answer> {
     let prompt = format!("Enter the password for {username}.");
-    let dialog = adw::AlertDialog::builder()
-        .heading(format!("Sign in to {connection}"))
-        .body(notice.map_or_else(|| prompt.clone(), |notice| format!("{notice}\n{prompt}")))
-        .close_response(CANCEL)
-        .default_response(CONNECT)
-        .build();
-    dialog.add_responses(&[(CANCEL, "Cancel"), (CONNECT, "Connect")]);
-    dialog.set_response_appearance(CONNECT, adw::ResponseAppearance::Suggested);
-    dialog.set_response_enabled(CONNECT, false);
-
-    // Enter in the entry activates the default response, Connect.
-    let entry = adw::PasswordEntryRow::builder()
-        .title("Password")
-        .activates_default(true)
-        .build();
-    entry.connect_changed(glib::clone!(
-        #[weak]
-        dialog,
-        move |entry| dialog.set_response_enabled(CONNECT, !entry.text().is_empty())
-    ));
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build();
-    list.append(&entry);
+    let entry = adw::PasswordEntryRow::builder().title("Password").build();
+    let (dialog, list) = widgets::entry_alert(
+        &format!("Sign in to {connection}"),
+        &notice.map_or_else(|| prompt.clone(), |notice| format!("{notice}\n{prompt}")),
+        (CONNECT, "Connect"),
+        &entry,
+        |text| !text.is_empty(),
+    );
     // A switch row, not a check button: GTK gives check buttons no action assistive tools can use.
     let remember = remember.map(|active| {
         let row = adw::SwitchRow::builder()
@@ -74,6 +59,18 @@ async fn ask_password(
         password: Password(entry.text().to_string()),
         remember: remember.is_some_and(|row| row.is_active()),
     })
+}
+
+/// What a session keeps for the saved connection.
+enum Keep {
+    Nothing,
+    /// The password, once the server has accepted it.
+    Password(Saved),
+    /// Every Entra refresh token, starting from `refresh_token`.
+    EntraSignIn {
+        saved: Saved,
+        refresh_token: Option<Password>,
+    },
 }
 
 /// Marks the window as connecting until dropped, so a second Connect is ignored meanwhile.
@@ -104,7 +101,7 @@ impl ConnectWindow {
     }
 
     /// Connects with what the form holds. The password comes from the command line, the keyring,
-    /// or the prompt, in that order; signing in on the remote login screen needs none.
+    /// or the prompt, in that order; signing in on the remote login screen or with Entra needs none.
     pub(super) fn attempt_connect(self: &Rc<Self>) {
         if self.connecting.get() {
             return;
@@ -127,9 +124,16 @@ impl ConnectWindow {
             self.ask_in_form(message);
             return;
         }
-        if self.general.sign_in.get() == SignIn::LoginScreen {
-            self.start_session(Password::default());
-            return;
+        match self.general.sign_in.get() {
+            SignIn::Password => {}
+            SignIn::LoginScreen => {
+                self.start_session(Password::default());
+                return;
+            }
+            SignIn::Entra => {
+                self.connect_with_entra();
+                return;
+            }
         }
         if self.general.username.text().trim().is_empty() {
             self.ask_in_form("Enter a user name to sign in with");
@@ -151,7 +155,7 @@ impl ConnectWindow {
             let this = &busy.0;
             let notice = match saved_id {
                 None => None,
-                Some(id) => match secrets::load(&id).await {
+                Some(id) => match secrets::load(Secret::Password, &id).await {
                     Ok(Some(password)) => {
                         this.start_session(Password(password));
                         return;
@@ -186,20 +190,27 @@ impl ConnectWindow {
         else {
             return;
         };
-        let mut remember = None;
+        let mut keep = Keep::Nothing;
         if let Some(saved) = account {
             if answer.remember {
-                remember = Some(saved);
+                keep = Keep::Password(saved);
             } else if saved.profile.password_saved {
-                self.forget_password().await;
+                self.forget_secret(Secret::Password).await;
             }
         }
-        self.start_session_remembering(answer.password, remember);
+        self.start_session_keeping(answer.password, keep);
     }
 
     async fn remember_password(self: &Rc<Self>, saved: &Saved, password: &Password) {
-        match secrets::store(&saved.id, &saved.profile.name, &password.0).await {
-            Ok(()) => self.set_password_saved(true),
+        match secrets::store(
+            Secret::Password,
+            &saved.id,
+            &saved.profile.name,
+            &password.0,
+        )
+        .await
+        {
+            Ok(()) => self.set_secret_saved(Secret::Password, true),
             Err(error) => {
                 tracing::warn!(%error, "saving the password failed");
                 self.toast(&format!("The password was not saved: {error}"));
@@ -207,28 +218,92 @@ impl ConnectWindow {
         }
     }
 
-    /// Removes the saved password of the connection the form shows. False, after telling the user,
-    /// when it could not be removed.
-    pub(super) async fn forget_password(self: &Rc<Self>) -> bool {
+    /// Removes `secret` of the connection the form shows. False, after telling the user, when it
+    /// could not be removed.
+    pub(super) async fn forget_secret(self: &Rc<Self>, secret: Secret) -> bool {
         let Some(id) = self.editing.borrow().as_ref().map(|saved| saved.id.clone()) else {
             return false;
         };
-        match secrets::forget(&id).await {
+        match secrets::forget(secret, &id).await {
             Ok(()) => {
-                self.set_password_saved(false);
+                self.set_secret_saved(secret, false);
                 true
             }
             Err(error) => {
-                tracing::warn!(%error, "removing the saved password failed");
-                self.toast(&format!("Could not remove the saved password: {error}"));
+                tracing::warn!(%error, ?secret, "removing a saved secret failed");
+                self.toast(&format!(
+                    "Could not remove the saved {}: {error}",
+                    secret.noun()
+                ));
                 false
             }
         }
     }
 
-    /// Records whether a password is saved in the connection's file. Only that changes: edits in
-    /// the form that weren't saved stay unsaved.
-    fn set_password_saved(self: &Rc<Self>, password_saved: bool) {
+    /// Connects with Microsoft Entra ID. With "Stay signed in" on in the form, a saved connection
+    /// starts from its saved sign-in, and keeps every new one.
+    fn connect_with_entra(self: &Rc<Self>) {
+        let Some(saved) = self
+            .saved_account()
+            .filter(|_| self.read_profile().keeps_sign_in())
+        else {
+            self.start_session(Password::default());
+            return;
+        };
+        let Some(busy) = self.begin_connecting() else {
+            return;
+        };
+        glib::spawn_future_local(async move {
+            let refresh_token = if saved.profile.sign_in_saved {
+                match secrets::load(Secret::EntraSignIn, &saved.id).await {
+                    Ok(token) => token.map(Password),
+                    Err(error) => {
+                        tracing::warn!(%error, "reading the saved sign-in failed; signing in in the browser");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let keep = Keep::EntraSignIn {
+                saved,
+                refresh_token,
+            };
+            busy.0.start_session_keeping(Password::default(), keep);
+        });
+    }
+
+    /// Saves `refresh_token` as the sign-in of connection `id`, named `name`. The connection's file
+    /// then records the sign-in, and "Stay signed in" on even if it was turned on in the form
+    /// without saving: a sign-in in the keyring is never left to a connection that doesn't keep it.
+    async fn keep_sign_in(self: &Rc<Self>, id: &str, name: &str, refresh_token: &Password) {
+        let stored = secrets::store(Secret::EntraSignIn, id, name, &refresh_token.0).await;
+        let recorded = self
+            .editing
+            .borrow()
+            .as_ref()
+            .is_some_and(|saved| saved.profile.sign_in_saved && saved.profile.stay_signed_in);
+        match stored {
+            Ok(()) if !recorded => self.update_saved_profile(|profile| {
+                profile.set_secret_saved(Secret::EntraSignIn, true);
+                profile.stay_signed_in = true;
+            }),
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(%error, "saving the sign-in failed");
+                self.toast(&format!("The sign-in was not saved: {error}"));
+            }
+        }
+    }
+
+    /// Records whether `secret` is saved in the connection's file.
+    fn set_secret_saved(self: &Rc<Self>, secret: Secret, saved_now: bool) {
+        self.update_saved_profile(|profile| profile.set_secret_saved(secret, saved_now));
+    }
+
+    /// Applies `change` to the saved connection the form edits, and writes its file. Only that
+    /// changes: edits in the form that weren't saved stay unsaved.
+    fn update_saved_profile(self: &Rc<Self>, change: impl FnOnce(&mut Profile)) {
         let Some(store) = &self.store else {
             return;
         };
@@ -237,7 +312,7 @@ impl ConnectWindow {
             let Some(saved) = editing.as_mut() else {
                 return;
             };
-            saved.profile.password_saved = password_saved;
+            change(&mut saved.profile);
             store.save(Some(&saved.id), &saved.profile)
         };
         if let Err(error) = written {
@@ -249,14 +324,22 @@ impl ConnectWindow {
     }
 
     fn start_session(self: &Rc<Self>, password: Password) {
-        self.start_session_remembering(password, None);
+        self.start_session_keeping(password, Keep::Nothing);
     }
 
-    /// Starts the session, and saves `password` for `remember` once the server has accepted it, so a
-    /// mistyped password is never kept: reusing it on every connect would add failed logons
-    /// toward an account lockout.
-    fn start_session_remembering(self: &Rc<Self>, password: Password, remember: Option<Saved>) {
-        let pending = remember.map(|saved| (saved, password.clone()));
+    /// Starts the session, keeping what `keep` says. A password is saved once the server has
+    /// accepted it, so a mistyped password is never kept: reusing it on every connect would add
+    /// failed logons toward an account lockout. An Entra sign-in starts from the saved refresh
+    /// token, if any, and every new one is saved.
+    fn start_session_keeping(self: &Rc<Self>, password: Password, keep: Keep) {
+        let (pending, keep_sign_in) = match keep {
+            Keep::Nothing => (None, None),
+            Keep::Password(saved) => (Some((saved, password.clone())), None),
+            Keep::EntraSignIn {
+                saved,
+                refresh_token,
+            } => (None, Some((saved, refresh_token))),
+        };
         let this = Rc::clone(self);
         let on_connected = move || {
             if let Some((saved, password)) = pending {
@@ -267,7 +350,7 @@ impl ConnectWindow {
         };
         let profile = self.read_profile();
         let plan = SessionPlan::new(&profile.monitors, profile.fullscreen);
-        let params = match profile.connect_params(
+        let mut params = match profile.connect_params(
             password,
             &plan.display,
             self.graphics_pipeline.get(),
@@ -280,6 +363,19 @@ impl ConnectWindow {
             }
         };
 
+        let on_sign_in_kept = keep_sign_in.map(|(saved, refresh_token)| {
+            params.keep_entra_sign_in = true;
+            params.entra_refresh_token = refresh_token;
+            let this = Rc::clone(self);
+            let (id, name) = (saved.id, saved.profile.name);
+            Box::new(move |refresh_token: Password| {
+                let (this, id, name) = (Rc::clone(&this), id.clone(), name.clone());
+                glib::spawn_future_local(async move {
+                    this.keep_sign_in(&id, &name, &refresh_token).await;
+                });
+            }) as Box<dyn Fn(Password)>
+        });
+
         let this = Rc::clone(self);
         let on_closed = move |closed| this.show_again(closed);
         match remote::open(
@@ -288,6 +384,7 @@ impl ConnectWindow {
             &plan,
             profile.shortcuts,
             on_connected,
+            on_sign_in_kept,
             on_closed,
         ) {
             Ok(()) => self.window.set_visible(false),

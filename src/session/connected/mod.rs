@@ -42,7 +42,9 @@ use super::drives::{self, DriveCompletions};
 use super::graphics::fallback::{self, DecodeDrops, DropVerdict, GraphicsFailed};
 use super::graphics::framebuffer;
 use super::graphics::stats::GraphicsStats;
-use super::reconnect::{Absorbed, Carryover, Desired, Wanted, net_error, sleep_until};
+use super::reconnect::{
+    Absorbed, Carryover, Desired, SessionLocked, Wanted, net_error, sleep_until,
+};
 use super::resize::{Request, Resizer};
 use super::{PointerShape, Rect, SessionCommand, SessionEvent, SharedFrame};
 
@@ -54,6 +56,11 @@ type Commands = UnboundedReceiver<SessionCommand>;
 pub(super) const CLOSED_REASON: &str = "Disconnected";
 const REDIRECT_UNSUPPORTED: &str =
     "The server asked to redirect the connection, which is not supported yet";
+
+/// `errorInfo` of a Set Error Info PDU when the remote session locked and Windows disconnected it.
+/// MS-RDPBCGR doesn't list it; Windows sends it for a session signed in with Microsoft Entra ID,
+/// whose lock screen can't be unlocked over RDP.
+const ERRINFO_SESSION_LOCKED: u32 = 0x0000_001C;
 
 /// How long to wait for the server to acknowledge a disconnect before dropping the socket.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -182,6 +189,8 @@ struct Session<'a> {
     local_addr: std::net::SocketAddr,
     capture: Links,
     drive_completions: Option<DriveCompletions>,
+    /// The I/O channel: data on other channels is not logged when it fails to process.
+    io_channel_id: u16,
 }
 
 impl<'a> Session<'a> {
@@ -222,6 +231,7 @@ impl<'a> Session<'a> {
             .and_then(drives::completions);
 
         let session = Self {
+            io_channel_id: result.io_channel_id,
             stage,
             desktop,
             writer,
@@ -446,6 +456,37 @@ impl<'a> Session<'a> {
                 return Ok(Flow::End(CLOSED_REASON.to_owned()));
             }
             Err(error) => {
+                // IronRDP refuses a Set Error Info code it doesn't know; the server is ending the
+                // session all the same.
+                if let Some(code) = server_error_info(action, &payload, self.io_channel_id) {
+                    tracing::info!(
+                        code = %format_args!("{code:#010x}"),
+                        %error,
+                        "the server ended the session with a code IronRDP doesn't know"
+                    );
+                    if code == ERRINFO_SESSION_LOCKED {
+                        return Err(anyhow::Error::new(SessionLocked));
+                    }
+                    return Ok(Flow::End(format!(
+                        "The remote computer ended the session (code 0x{code:08X})"
+                    )));
+                }
+                // IronRDP's error names the field, not its value: the PDU's start shows what the
+                // server sent. Not for virtual channels, whose data can be the user's clipboard
+                // or files.
+                match virtual_channel_of(action, &payload, self.io_channel_id) {
+                    Some(channel) => tracing::warn!(
+                        channel,
+                        len = payload.len(),
+                        "channel data from the server failed to process"
+                    ),
+                    None => tracing::warn!(
+                        ?action,
+                        len = payload.len(),
+                        start = %hex_prefix(&payload, FAILED_PDU_LOGGED),
+                        "data from the server failed to process"
+                    ),
+                }
                 let error =
                     anyhow::Error::new(error).context("Processing data from the server failed");
                 if fallback::raised_by_graphics_pipeline(&error) {
@@ -867,9 +908,117 @@ async fn notified(notify: &Option<Arc<tokio::sync::Notify>>) {
     }
 }
 
+/// The virtual channel `frame` carries data for, if any: X.224 data on a channel other than the
+/// I/O channel.
+fn virtual_channel_of(action: Action, frame: &[u8], io_channel_id: u16) -> Option<u16> {
+    let (channel_id, _) = send_data(action, frame)?;
+    (channel_id != io_channel_id).then_some(channel_id)
+}
+
+/// The channel and user data of `frame`, if it is X.224 data (an MCS Send Data Indication).
+fn send_data(action: Action, frame: &[u8]) -> Option<(u16, &[u8])> {
+    if action != Action::X224 {
+        return None;
+    }
+    let data = ironrdp::pdu::mcs::decode_send_data_indication(frame).ok()?;
+    Some((data.channel_id, data.user_data))
+}
+
+/// The `errorInfo` of `frame`, if it is a Set Error Info PDU (MS-RDPBCGR 2.2.5.1.1) on the I/O
+/// channel, read by hand. After the Share Control Header (6 bytes) and the Share Data Header (12
+/// bytes): `pduType` says data PDU, `pduType2` Set Error Info, and nothing is compressed.
+fn server_error_info(action: Action, frame: &[u8], io_channel_id: u16) -> Option<u32> {
+    const PDUTYPE_DATAPDU: u16 = 0x7;
+    const PDUTYPE2_SET_ERROR_INFO_PDU: u8 = 0x2F;
+    const PACKET_COMPRESSED: u8 = 0x20;
+    let (channel_id, pdu) = send_data(action, frame)?;
+    if channel_id != io_channel_id {
+        return None;
+    }
+    let pdu_type = u16::from_le_bytes(pdu.get(2..4)?.try_into().ok()?);
+    let is_error_info = pdu_type & 0xF == PDUTYPE_DATAPDU
+        && *pdu.get(14)? == PDUTYPE2_SET_ERROR_INFO_PDU
+        && *pdu.get(15)? & PACKET_COMPRESSED == 0;
+    is_error_info.then_some(u32::from_le_bytes(pdu.get(18..22)?.try_into().ok()?))
+}
+
+/// How many bytes of a PDU that failed to process are logged.
+const FAILED_PDU_LOGGED: usize = 64;
+
+/// The first `max` bytes of `bytes` in hex, with `…` when there are more.
+fn hex_prefix(bytes: &[u8], max: usize) -> String {
+    let mut text = bytes
+        .iter()
+        .take(max)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if bytes.len() > max {
+        text.push_str(" …");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Set Error Info PDU Windows sent when an Entra session locked, as Remotini logged it.
+    const LOCKED: &str = "03 00 00 24 02 f0 80 68 00 01 03 eb 30 16 16 00 17 00 00 00 ea 03 01 00 00 01 16 00 2f 00 00 00 1c 00 00 00";
+
+    fn hex(text: &str) -> Vec<u8> {
+        text.split(' ')
+            .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn reads_an_error_info_code_ironrdp_refuses() {
+        let frame = hex(LOCKED);
+        assert_eq!(
+            server_error_info(Action::X224, &frame, 1003),
+            Some(ERRINFO_SESSION_LOCKED)
+        );
+        // Not the I/O channel, not X.224, or cut short: not an error info.
+        assert_eq!(server_error_info(Action::X224, &frame, 1004), None);
+        assert_eq!(server_error_info(Action::FastPath, &frame, 1003), None);
+        assert_eq!(server_error_info(Action::X224, &frame[..30], 1003), None);
+        // IronRDP refuses the code, which is why it is read by hand.
+        let user_data = &frame[14..];
+        assert!(
+            ironrdp::core::decode::<ironrdp::pdu::rdp::headers::ShareControlHeader>(user_data)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn channel_data_is_told_from_the_io_channel() {
+        let frame = |channel_id| {
+            let data = ironrdp::pdu::mcs::SendDataIndication {
+                initiator_id: 1002,
+                channel_id,
+                user_data: std::borrow::Cow::Borrowed(&[1, 2, 3]),
+            };
+            ironrdp::core::encode_vec(&ironrdp::pdu::x224::X224(data)).unwrap()
+        };
+        assert_eq!(
+            virtual_channel_of(Action::X224, &frame(1004), 1003),
+            Some(1004)
+        );
+        assert_eq!(virtual_channel_of(Action::X224, &frame(1003), 1003), None);
+        assert_eq!(
+            virtual_channel_of(Action::FastPath, &frame(1004), 1003),
+            None
+        );
+        assert_eq!(virtual_channel_of(Action::X224, &[0x03, 0x00], 1003), None);
+    }
+
+    #[test]
+    fn a_failed_pdu_is_logged_in_hex() {
+        assert_eq!(hex_prefix(&[0x00, 0xab, 0x10], 4), "00 ab 10");
+        assert_eq!(hex_prefix(&[1, 2, 3], 2), "01 02 …");
+        assert_eq!(hex_prefix(&[], 2), "");
+    }
 
     #[test]
     fn only_addresses_of_this_computer_are_assigned() {

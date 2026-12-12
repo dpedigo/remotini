@@ -8,8 +8,8 @@ use ironrdp::connector::sspi::{self, credssp::NStatusCode};
 use ironrdp::connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp::pdu::nego::FailureCode;
 
-use crate::session::reconnect::{self, net_error};
-use crate::session::{ConnectParams, CredentialsRejected};
+use crate::session::reconnect::{self, error_chain, net_error};
+use crate::session::{Authentication, ConnectParams, CredentialsRejected};
 
 /// A connect failure as a message a user can act on. The result keeps an [`io::Error`] of the original
 /// kind so that [`reconnect::is_network_drop`] can recognise it.
@@ -32,6 +32,9 @@ pub(super) enum Stage {
     Negotiation,
     /// CredSSP, Client Info and the rest of the sequence: credentials have been (or are being) sent.
     SignIn,
+    /// [`Stage::SignIn`] after the user was asked about the certificate. A connection that drops
+    /// may have been closed by a server that stopped waiting for the answer.
+    SignInAfterPrompt,
 }
 
 /// Turns a connector failure into a message a user can act on.
@@ -59,11 +62,17 @@ pub(super) fn describe_connector_error(
                 anyhow!("Authentication failed: check the username, password and domain ({detail})")
             }
         },
+        ConnectorErrorKind::EntraAuth(code) => {
+            tracing::info!(%detail, "the server refused the Entra sign-in");
+            anyhow!(
+                "The remote computer refused the Microsoft Entra ID sign-in (error 0x{code:08X}). The account may not be allowed to sign in there, or the computer's Entra registration may not match its name"
+            )
+        }
         ConnectorErrorKind::AccessDenied => anyhow!(
             "This account isn't allowed to connect to the remote computer. An administrator can add it to the Remote Desktop Users group"
         ),
         ConnectorErrorKind::Negotiation(failure) => {
-            match negotiation_refusal(failure.code(), params.login_screen) {
+            match negotiation_refusal(failure.code(), params.authentication) {
                 Some(message) => {
                     tracing::info!(%detail, "the server refused the security settings");
                     anyhow!(message)
@@ -76,16 +85,29 @@ pub(super) fn describe_connector_error(
                 "Connecting to {}:{} failed: {detail}",
                 params.host, params.port
             );
-            match (reconnect::transient_kind_in(error), stage) {
-                // Keep the network failure's kind so a reconnect can recognise it.
-                (Some(kind), Stage::Negotiation) => net_error(kind, message),
-                (Some(_), Stage::SignIn) if params.login_screen => anyhow!(
+            let described = match reconnect::transient_kind_in(error) {
+                None => anyhow!(message),
+                // Keep the network failure's kind so a reconnect can recognise it. During sign-in
+                // only with Entra: retrying a token, unlike a password, can't lock the account.
+                Some(kind)
+                    if stage == Stage::Negotiation
+                        || params.authentication == Authentication::Entra =>
+                {
+                    net_error(kind, message)
+                }
+                Some(_) if params.authentication == Authentication::LoginScreen => anyhow!(
                     "The server closed the connection while the session was being set up ({detail})"
                 ),
-                (Some(_), Stage::SignIn) => anyhow!(
+                Some(_) => anyhow!(
                     "The server closed the connection during sign-in; the password may have changed or the account may be locked ({detail})"
                 ),
-                (None, _) => anyhow!(message),
+            };
+            if stage == Stage::SignInAfterPrompt {
+                described.context(
+                    "The server may have closed the connection while waiting for the certificate decision",
+                )
+            } else {
+                described
             }
         }
     }
@@ -144,10 +166,15 @@ fn sign_in_refusal(error: &sspi::Error) -> Option<&'static str> {
 const CLOCK_SKEW: &str = "The clocks of this computer and the remote computer or its domain differ too much. Correct the time and connect again";
 
 /// A readable message for a security protocol the server refused during negotiation.
-/// `login_screen`: Remotini asked for TLS without network level authentication.
-fn negotiation_refusal(code: FailureCode, login_screen: bool) -> Option<&'static str> {
+fn negotiation_refusal(code: FailureCode, authentication: Authentication) -> Option<&'static str> {
     let message = match code {
-        FailureCode::HYBRID_REQUIRED_BY_SERVER if login_screen => {
+        // Asked for Entra only, a server that doesn't offer it names the protocol it wants.
+        FailureCode::SSL_REQUIRED_BY_SERVER | FailureCode::HYBRID_REQUIRED_BY_SERVER
+            if authentication == Authentication::Entra =>
+        {
+            "The remote computer doesn't accept Microsoft Entra ID sign-in. It must be joined to Microsoft Entra ID and allow Entra sign-in for Remote Desktop; otherwise choose Password under Sign in with"
+        }
+        FailureCode::HYBRID_REQUIRED_BY_SERVER if authentication == Authentication::LoginScreen => {
             "The remote computer requires network level authentication. Choose Password under Sign in with"
         }
         FailureCode::SSL_NOT_ALLOWED_BY_SERVER => {
@@ -160,19 +187,11 @@ fn negotiation_refusal(code: FailureCode, login_screen: bool) -> Option<&'static
             "The remote computer requires a client certificate, which Remotini doesn't support"
         }
         FailureCode::ENTRA_AUTH_REQUIRED_BY_SERVER => {
-            "The remote computer requires Microsoft Entra ID sign-in, which Remotini doesn't support yet"
+            "The remote computer requires Microsoft Entra ID sign-in. Choose Microsoft Entra ID under Sign in with"
         }
         _ => return None,
     };
     Some(message)
-}
-
-/// Renders a connector error and its sources as one line.
-fn error_chain(error: &ConnectorError) -> String {
-    anyhow::Chain::new(error)
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(": ")
 }
 
 #[cfg(test)]
@@ -225,9 +244,36 @@ mod tests {
     #[test]
     fn requiring_nla_points_at_the_sign_in_choice_only_without_it() {
         let hybrid = FailureCode::HYBRID_REQUIRED_BY_SERVER;
-        assert!(negotiation_refusal(hybrid, true).is_some());
-        assert!(negotiation_refusal(hybrid, false).is_none());
-        assert!(negotiation_refusal(FailureCode::SSL_NOT_ALLOWED_BY_SERVER, false).is_some());
+        assert!(negotiation_refusal(hybrid, Authentication::LoginScreen).is_some());
+        assert!(negotiation_refusal(hybrid, Authentication::Password).is_none());
+        let legacy = FailureCode::SSL_NOT_ALLOWED_BY_SERVER;
+        assert!(negotiation_refusal(legacy, Authentication::Password).is_some());
+    }
+
+    #[test]
+    fn a_server_without_entra_says_so() {
+        for code in [
+            FailureCode::SSL_REQUIRED_BY_SERVER,
+            FailureCode::HYBRID_REQUIRED_BY_SERVER,
+        ] {
+            let message = negotiation_refusal(code, Authentication::Entra).unwrap();
+            assert!(
+                message.contains("doesn't accept Microsoft Entra ID"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drop_during_entra_sign_in_is_retried() {
+        let error = <ConnectorError as ironrdp::connector::ConnectorErrorExt>::custom(
+            "test",
+            io::Error::from(io::ErrorKind::ConnectionReset),
+        );
+        let mut params = ConnectParams::for_tests();
+        params.authentication = Authentication::Entra;
+        let error = describe_connector_error(&error, &params, Stage::SignIn);
+        assert!(reconnect::is_network_drop(&error));
     }
 
     #[test]
@@ -240,5 +286,16 @@ mod tests {
         let error = dropped(Stage::SignIn);
         assert!(!reconnect::is_network_drop(&error));
         assert!(format!("{error:#}").contains("during sign-in"));
+    }
+
+    #[test]
+    fn only_a_drop_after_the_certificate_prompt_blames_the_wait() {
+        let error = dropped(Stage::SignInAfterPrompt);
+        assert!(format!("{error:#}").contains("waiting for the certificate decision"));
+
+        let refusal = ConnectorError::new("Entra", ConnectorErrorKind::EntraAuth(0x8009_0308));
+        let params = ConnectParams::for_tests();
+        let error = describe_connector_error(&refusal, &params, Stage::SignInAfterPrompt);
+        assert!(!format!("{error:#}").contains("certificate"));
     }
 }

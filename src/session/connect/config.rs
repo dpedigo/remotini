@@ -10,7 +10,7 @@ use ironrdp::pdu::rdp::client_info::{CompressionType, PerformanceFlags, Timezone
 
 use super::keyboard::Keyboard;
 use crate::session::layout::{self, MonitorPlan};
-use crate::session::{ConnectParams, Effects, VisualEffects};
+use crate::session::{Authentication, ConnectParams, Effects, VisualEffects};
 
 /// The RDP client name is limited to 15 characters.
 const CLIENT_NAME_MAX: usize = 15;
@@ -103,7 +103,10 @@ pub(super) fn build_config(
     audio: bool,
     microphone: bool,
 ) -> ironrdp::connector::Config {
-    let login_screen = params.login_screen;
+    let authentication = params.authentication;
+    let login_screen = authentication == Authentication::LoginScreen;
+    // With Entra the password is empty: the token signs in, and the user name only goes into the
+    // Client Info.
     let (username, password) = if login_screen {
         (String::new(), String::new())
     } else {
@@ -142,9 +145,10 @@ pub(super) fn build_config(
         } else {
             params.domain.clone()
         },
-        // Login screen: TLS only. Otherwise NLA (CredSSP over TLS).
+        // Password: NLA (CredSSP over TLS). Login screen: TLS only. Entra: the connector's
+        // `with_entra_auth` asks for RDS AAD only, whatever these say.
         enable_tls: true,
-        enable_credssp: !login_screen,
+        enable_credssp: authentication == Authentication::Password,
         enable_standard_rdp_security: false,
         keyboard_type: keyboard.kind,
         keyboard_subtype: keyboard.subtype,
@@ -167,7 +171,7 @@ pub(super) fn build_config(
         platform: MajorPlatformType::UNIX,
         enable_server_pointer: true,
         request_data: None,
-        autologon: !login_screen,
+        autologon: authentication == Authentication::Password,
         enable_audio_playback: false,
         // INFO_AUDIOCAPTURE: the server may open AUDIO_INPUT.
         enable_audio_capture: microphone,

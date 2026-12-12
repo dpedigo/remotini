@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
+use self::secrets::Secret;
 use crate::capture::DeviceChoice;
 use crate::session::{Reconnect, SharedFolder, VisualEffects};
 
@@ -87,6 +88,29 @@ pub enum SignIn {
     /// Without credentials, on the remote computer's own login screen (no network level
     /// authentication).
     LoginScreen,
+    /// With Microsoft Entra ID, in the browser. The user name is optional: it suggests the account.
+    Entra,
+}
+
+impl SignIn {
+    /// Whether signing in this way sends a password.
+    pub fn uses_password(self) -> bool {
+        self == Self::Password
+    }
+
+    /// Whether signing in this way uses the user name.
+    pub fn uses_username(self) -> bool {
+        self != Self::LoginScreen
+    }
+
+    /// The secret the keyring can hold for signing in this way.
+    pub fn secret(self) -> Option<Secret> {
+        match self {
+            Self::Password => Some(Secret::Password),
+            Self::LoginScreen => None,
+            Self::Entra => Some(Secret::EntraSignIn),
+        }
+    }
 }
 
 /// Everything the connect form holds except the password. Its file format is [`file`]'s.
@@ -118,6 +142,11 @@ pub struct Profile {
     pub shared_folders: Vec<SharedFolder>,
     /// A password for this connection is in the keyring, filed under the connection's id.
     pub password_saved: bool,
+    /// With [`SignIn::Entra`]: keep the sign-in in the keyring, so the next session needs no
+    /// browser.
+    pub stay_signed_in: bool,
+    /// A Microsoft Entra ID sign-in for this connection is in the keyring, filed under its id.
+    pub sign_in_saved: bool,
 }
 
 impl Default for Profile {
@@ -141,17 +170,41 @@ impl Default for Profile {
             prevent_lock: false,
             shared_folders: Vec::new(),
             password_saved: false,
+            stay_signed_in: false,
+            sign_in_saved: false,
         }
     }
 }
 
 impl Profile {
-    /// `user@host`, or the host alone, for the list of saved connections.
+    /// `host · user`, or the host alone, for the list of saved connections. Not `user@host`: a
+    /// user name such as `alice@corp.example.com` already has an `@`.
     pub fn summary(&self) -> String {
-        if self.username.is_empty() || self.sign_in == SignIn::LoginScreen {
+        if self.username.is_empty() || !self.sign_in.uses_username() {
             self.host.clone()
         } else {
-            format!("{}@{}", self.username, self.host)
+            format!("{} · {}", self.host, self.username)
+        }
+    }
+
+    /// Whether the connection keeps its Microsoft Entra ID sign-in in the keyring.
+    pub fn keeps_sign_in(&self) -> bool {
+        self.sign_in == SignIn::Entra && self.stay_signed_in
+    }
+
+    /// Whether the keyring holds `secret` for this connection.
+    pub fn secret_saved(&self, secret: Secret) -> bool {
+        match secret {
+            Secret::Password => self.password_saved,
+            Secret::EntraSignIn => self.sign_in_saved,
+        }
+    }
+
+    /// Records whether the keyring holds `secret` for this connection.
+    pub fn set_secret_saved(&mut self, secret: Secret, saved: bool) {
+        match secret {
+            Secret::Password => self.password_saved = saved,
+            Secret::EntraSignIn => self.sign_in_saved = saved,
         }
     }
 
@@ -482,7 +535,10 @@ mod tests {
     #[test]
     fn summary() {
         let mut p = profile("x");
-        assert_eq!(p.summary(), "alice@10.0.0.5:3390");
+        assert_eq!(p.summary(), "10.0.0.5:3390 · alice");
+        p.sign_in = SignIn::Entra;
+        p.username = "alice@corp.example.com".into();
+        assert_eq!(p.summary(), "10.0.0.5:3390 · alice@corp.example.com");
         p.sign_in = SignIn::LoginScreen;
         assert_eq!(p.summary(), "10.0.0.5:3390");
     }

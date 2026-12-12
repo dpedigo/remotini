@@ -8,7 +8,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use super::capture::{CaptureState, Prompt};
-use super::dialogs::{self, CertificateDialog};
+use super::dialogs::{self, CertificateDialog, EntraSignInDialog};
 use super::geometry;
 use super::header::SEND_KEYS;
 use super::plan::SessionPlan;
@@ -18,8 +18,8 @@ use super::window::MonitorWindow;
 use crate::capture::{DeviceChoice, DeviceKind, KINDS, PerKind};
 use crate::profiles::ShortcutMode;
 use crate::session::{
-    self, CertificateDecision, CertificateInfo, ConnectParams, MonitorSpec, Rect, SessionCommand,
-    SessionEvent, SessionHandle,
+    self, Authentication, CertificateDecision, CertificateInfo, ConnectParams, MonitorSpec,
+    Password, Rect, SessionCommand, SessionEvent, SessionHandle,
 };
 use crate::ui::widgets::Timer;
 
@@ -39,8 +39,9 @@ pub enum Closed {
 }
 
 /// Opens the session windows and starts connecting. `on_connected` runs when the first connection
-/// is established (with NLA, the server has accepted the credentials by then), and `on_closed` once
-/// the windows are gone.
+/// is established (with NLA, the server has accepted the credentials by then),
+/// `on_sign_in_kept`, if given, with each refresh token of a kept Entra sign-in
+/// ([`SessionEvent::EntraSignInKept`]), and `on_closed` once the windows are gone.
 ///
 /// `shortcuts` is the initial [`ShortcutMode`]; the header bar toggle can change it during the session.
 ///
@@ -51,11 +52,12 @@ pub fn open(
     plan: &SessionPlan,
     shortcuts: ShortcutMode,
     on_connected: impl FnOnce() + 'static,
+    on_sign_in_kept: Option<Box<dyn Fn(Password)>>,
     on_closed: impl Fn(Closed) + 'static,
 ) -> std::io::Result<()> {
     let host = params.host.clone();
     let initial_monitors = params.monitors.clone();
-    let login_screen = params.login_screen;
+    let login_screen = params.authentication == Authentication::LoginScreen;
     let capture = PerKind::new(|kind| {
         let device = match kind {
             DeviceKind::Microphone => &params.microphone,
@@ -112,9 +114,11 @@ pub fn open(
         last_specs: RefCell::new(initial_monitors),
         connecting_toast: RefCell::new(Some(connecting_toast)),
         certificate_dialog: RefCell::new(None),
+        entra_dialog: RefCell::new(None),
         disconnecting: Cell::new(false),
         finished: Cell::new(false),
         on_connected: RefCell::new(Some(Box::new(on_connected))),
+        on_sign_in_kept,
         on_closed: Box::new(on_closed),
         credentials_rejected: Cell::new(false),
         frame_pending: Cell::new(false),
@@ -170,10 +174,12 @@ struct Controller {
     last_specs: RefCell<Option<Vec<MonitorSpec>>>,
     connecting_toast: RefCell<Option<adw::Toast>>,
     certificate_dialog: RefCell<Option<CertificateDialog>>,
+    entra_dialog: RefCell<Option<EntraSignInDialog>>,
     disconnecting: Cell<bool>,
     finished: Cell<bool>,
     /// Taken at the first `Connected`.
     on_connected: RefCell<Option<Box<dyn FnOnce()>>>,
+    on_sign_in_kept: Option<Box<dyn Fn(Password)>>,
     on_closed: Box<dyn Fn(Closed)>,
     /// Set when the server rejected the password; passed to `on_closed`.
     credentials_rejected: Cell<bool>,
@@ -665,6 +671,11 @@ impl Controller {
     /// Handles every event except `Ended`, which ends [`Self::run_events`].
     fn on_event(self: &Rc<Self>, event: SessionEvent) {
         match event {
+            SessionEvent::EntraSignInKept { refresh_token } => {
+                if let Some(on_sign_in_kept) = &self.on_sign_in_kept {
+                    on_sign_in_kept(refresh_token);
+                }
+            }
             SessionEvent::FoldersNotShared { names } => {
                 if let Some(primary) = self.primary() {
                     let title = match names.as_slice() {
@@ -725,6 +736,16 @@ impl Controller {
             SessionEvent::FrameReady => self.schedule_frame(),
             SessionEvent::CertificatePrompt { info, reply } => {
                 glib::spawn_future_local(Rc::clone(self).ask_certificate(info, reply));
+            }
+            SessionEvent::EntraSignIn {
+                url,
+                problem,
+                reply,
+                settled,
+            } => {
+                glib::spawn_future_local(
+                    Rc::clone(self).ask_entra_sign_in(url, problem, reply, settled),
+                );
             }
             SessionEvent::PointerDefault => {
                 self.windows.iter().for_each(|w| w.view.reset_cursor());
@@ -794,9 +815,55 @@ impl Controller {
         let _ = reply.send(decision).await;
     }
 
+    /// Asks the user to sign in in the browser. The browser usually hands the address back to the
+    /// session itself, which closes `settled` and with it the dialog; otherwise the user pastes it
+    /// and it goes to `reply`. Cancelling drops `reply`, which ends the session.
+    async fn ask_entra_sign_in(
+        self: Rc<Self>,
+        url: String,
+        problem: Option<String>,
+        reply: async_channel::Sender<String>,
+        settled: async_channel::Receiver<()>,
+    ) {
+        let dialog = EntraSignInDialog::new(url, problem.as_deref());
+        *self.entra_dialog.borrow_mut() = Some(dialog.clone());
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[strong]
+            dialog,
+            async move {
+                let _ = settled.recv().await;
+                // Only if it is still open: the user may have answered.
+                if this.release_entra_dialog(&dialog) {
+                    dialog.force_close();
+                }
+            }
+        ));
+        let address = dialog.ask(self.primary().map(|w| &w.window)).await;
+        self.release_entra_dialog(&dialog);
+        if let Some(address) = address {
+            let _ = reply.send(address).await;
+        }
+    }
+
+    /// Forgets `dialog` if it is still the open sign-in dialog, which a later sign-in's dialog may
+    /// have replaced. Returns whether it was.
+    fn release_entra_dialog(&self, dialog: &EntraSignInDialog) -> bool {
+        let mut slot = self.entra_dialog.borrow_mut();
+        let mine = slot.as_ref().is_some_and(|d| d.is(dialog));
+        if mine {
+            slot.take();
+        }
+        mine
+    }
+
     async fn on_ended(&self, reason: &str, error: bool) {
-        // The session is gone, so an open certificate question is moot.
+        // The session is gone, so an open question is moot.
         if let Some(dialog) = self.certificate_dialog.take() {
+            dialog.force_close();
+        }
+        if let Some(dialog) = self.entra_dialog.take() {
             dialog.force_close();
         }
         self.detach_views();

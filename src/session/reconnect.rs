@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 
 use super::devices::CaptureWish;
+use super::entra::Entra;
 use super::layout;
 use super::resize::Request;
 use super::{
@@ -85,11 +86,33 @@ pub(super) fn transient_kind_in(
     })
 }
 
+/// Renders an error and its sources as one line.
+pub(super) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    anyhow::Chain::new(error)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
 /// How long a re-established session must stay up to end the outage.
 const HEALTHY_UPTIME: Duration = Duration::from_secs(10);
 
 /// How long after the network changes to try again: addresses, routes and DNS arrive in a burst.
 const NETWORK_SETTLE: Duration = Duration::from_secs(1);
+
+/// The connection ended because the remote session locked. Sits in the error chain: the session
+/// then waits for the user to reconnect ([`Outage::lock`]), which signs in again. Reconnecting by
+/// itself would undo the lock.
+#[derive(Debug)]
+pub(super) struct SessionLocked;
+
+impl std::fmt::Display for SessionLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The remote session locked")
+    }
+}
+
+impl std::error::Error for SessionLocked {}
 
 /// Whether a session that lasted `uptime` ended the outage before it. A server that accepts the
 /// connection and drops it again at once must not, or the backoff would never grow and the time
@@ -100,11 +123,12 @@ pub(super) fn is_healthy(uptime: Duration) -> bool {
 
 /// One stretch without a working connection: from the drop until a reconnected session proves
 /// healthy. It counts the attempts for the backoff and ends at a deadline, pushed back by any time
-/// spent without a network.
+/// spent without a network. A locked outage ([`SessionLocked`]) waits for the user from the start.
 #[derive(Debug)]
 pub(super) struct Outage {
     deadline: Instant,
     attempts: u32,
+    locked: bool,
 }
 
 impl Outage {
@@ -112,17 +136,33 @@ impl Outage {
         Self {
             deadline: now + limit,
             attempts: 0,
+            locked: false,
         }
     }
 
     /// Counts the next attempt and returns how long to wait before it, or `None` once the time
-    /// limit has run out.
+    /// limit has run out or the outage is locked.
     pub(super) fn next_delay(&mut self, now: Instant) -> Option<Duration> {
-        if now >= self.deadline {
+        if self.locked || now >= self.deadline {
             return None;
         }
         self.attempts += 1;
         Some(backoff(self.attempts))
+    }
+
+    /// The remote session locked: no more attempts until the user asks for one, which starts a new
+    /// outage.
+    pub(super) fn lock(&mut self) {
+        self.locked = true;
+    }
+
+    /// What the session shows while it waits for the user.
+    pub(super) fn stopped_status(&self) -> ReconnectStatus {
+        if self.locked {
+            ReconnectStatus::Locked
+        } else {
+            ReconnectStatus::Stopped
+        }
     }
 
     /// Time spent without a network doesn't count against the limit.
@@ -284,6 +324,8 @@ pub(super) struct Carryover {
     pub auto_reconnect_cookie: Option<ServerAutoReconnect>,
     /// The shared folders last reported missing ([`super::SessionEvent::FoldersNotShared`]).
     pub missing_folders: Vec<String>,
+    /// The Microsoft Entra ID key and token, once made: a reconnect reuses or renews the token.
+    pub entra: Option<Entra>,
 }
 
 /// How waiting for the next attempt ended.
@@ -297,12 +339,13 @@ pub(super) enum Waited {
 
 /// Waits before the next attempt, remembering layout, visibility and network commands and dropping
 /// input. `delay` is the backoff; `None` means the session stopped trying and waits for
-/// `RetryNow`. `announce` hears every change of status.
+/// `RetryNow`, announced as `stopped`. `announce` hears every change of status.
 ///
 /// While the computer has no network the backoff pauses. A network change (coming back, a new
 /// address, a VPN) shortens the wait to [`NETWORK_SETTLE`], and `RetryNow` ends it.
 pub(super) async fn wait_to_retry(
     delay: Option<Duration>,
+    stopped: ReconnectStatus,
     commands: &mut UnboundedReceiver<SessionCommand>,
     desired: &mut Desired,
     mut announce: impl FnMut(ReconnectStatus),
@@ -331,7 +374,7 @@ pub(super) async fn wait_to_retry(
             deadline = deadline.map(|at: Instant| at.min(settled));
         }
         let status = match deadline {
-            None => ReconnectStatus::Stopped,
+            None => stopped,
             Some(_) if waiting_offline => ReconnectStatus::Offline,
             Some(at) => ReconnectStatus::Waiting(at.saturating_duration_since(now)),
         };
@@ -485,6 +528,16 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_outage_waits_for_the_user() {
+        let start = Instant::now();
+        let mut outage = Outage::new(start, Duration::from_secs(60));
+        assert_eq!(outage.stopped_status(), ReconnectStatus::Stopped);
+        outage.lock();
+        assert_eq!(outage.next_delay(start), None);
+        assert_eq!(outage.stopped_status(), ReconnectStatus::Locked);
+    }
+
+    #[test]
     fn layout_and_visibility_commands_are_remembered_newest_wins() {
         let mut desired = Desired::default();
         assert_eq!(
@@ -580,7 +633,14 @@ mod tests {
         })
         .unwrap();
         tx.send(SessionCommand::RetryNow).unwrap();
-        wait_to_retry(None, &mut rx, &mut desired, |_| {}).await;
+        wait_to_retry(
+            None,
+            ReconnectStatus::Stopped,
+            &mut rx,
+            &mut desired,
+            |_| {},
+        )
+        .await;
         let wish = desired.capture(DeviceKind::Camera);
         assert!(wish.on);
         assert_eq!(wish.device, DeviceChoice::Device("cam.a".into()));
@@ -634,7 +694,14 @@ mod tests {
         let (statuses, announce) = recorder();
         let delay = Some(Duration::from_secs(4));
         assert_eq!(
-            wait_to_retry(delay, &mut rx, &mut latest, announce).await,
+            wait_to_retry(
+                delay,
+                ReconnectStatus::Stopped,
+                &mut rx,
+                &mut latest,
+                announce
+            )
+            .await,
             retried(0)
         );
         assert!(latest.layout.is_some());
@@ -644,12 +711,19 @@ mod tests {
         );
         tx.send(SessionCommand::Disconnect).unwrap();
         assert_eq!(
-            wait_to_retry(delay, &mut rx, &mut latest, |_| {}).await,
+            wait_to_retry(
+                delay,
+                ReconnectStatus::Stopped,
+                &mut rx,
+                &mut latest,
+                |_| {}
+            )
+            .await,
             Waited::Cancelled
         );
         drop(tx);
         assert_eq!(
-            wait_to_retry(None, &mut rx, &mut latest, |_| {}).await,
+            wait_to_retry(None, ReconnectStatus::Stopped, &mut rx, &mut latest, |_| {}).await,
             Waited::Cancelled
         );
     }
@@ -662,14 +736,28 @@ mod tests {
         tx.send(SessionCommand::RetryNow).unwrap();
         let (statuses, announce) = recorder();
         assert_eq!(
-            wait_to_retry(None, &mut rx, &mut desired, announce).await,
+            wait_to_retry(
+                None,
+                ReconnectStatus::Stopped,
+                &mut rx,
+                &mut desired,
+                announce
+            )
+            .await,
             retried(0)
         );
         assert_eq!(*statuses.borrow(), [ReconnectStatus::Stopped]);
         tx.send(SessionCommand::RetryNow).unwrap();
         let delay = Some(Duration::from_secs(15));
         assert_eq!(
-            wait_to_retry(delay, &mut rx, &mut desired, |_| {}).await,
+            wait_to_retry(
+                delay,
+                ReconnectStatus::Stopped,
+                &mut rx,
+                &mut desired,
+                |_| {}
+            )
+            .await,
             retried(0)
         );
         assert_eq!(Instant::now(), start, "no time passed");
@@ -684,7 +772,14 @@ mod tests {
             .unwrap();
         let delay = Some(Duration::from_secs(15));
         assert_eq!(
-            wait_to_retry(delay, &mut rx, &mut desired, |_| {}).await,
+            wait_to_retry(
+                delay,
+                ReconnectStatus::Stopped,
+                &mut rx,
+                &mut desired,
+                |_| {}
+            )
+            .await,
             retried(0)
         );
         assert_eq!(Instant::now() - start, NETWORK_SETTLE);
@@ -705,7 +800,14 @@ mod tests {
             tx
         });
         let delay = Some(Duration::from_secs(8));
-        let waited = wait_to_retry(delay, &mut rx, &mut desired, announce).await;
+        let waited = wait_to_retry(
+            delay,
+            ReconnectStatus::Stopped,
+            &mut rx,
+            &mut desired,
+            announce,
+        )
+        .await;
         assert_eq!(waited, retried(100));
         assert!(!desired.offline);
         assert_eq!(

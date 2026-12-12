@@ -27,7 +27,7 @@ ui/remote/controller.rs ◄── SessionEvent (async_channel) ── session th
 - **Pixels go through `SharedFrame`** (`session/graphics/framebuffer.rs`), never through messages. The session writes damage into it and sends `FrameReady`; the controller takes the frame on the next frame-clock tick of a session window, so one texture is built per displayed frame.
 - **Other threads reach the session loop through queues:** PipeWire callbacks (microphone, camera) through `session/devices/uplink.rs`, the clipboard through its own unbounded queue (`session/clipboard/mod.rs`; the command channel drops commands while connecting). The session loop never blocks on a device; opening and closing streams runs on worker threads (`session/devices/mod.rs`). Shared folders do their file I/O on one worker thread per folder and wake the loop to send the answers (`session/drives.rs`).
 - **One PipeWire thread serves the whole app** (`capture/thread.rs`, through `Capture::shared()`, which never blocks).
-- **State that outlives a connection** (clipboard bridge, audio backend, `SharedFrame`, layout, visibility, microphone and camera wishes, accepted certificate) is carried across reconnects in `session/reconnect.rs`. New per-session state usually belongs there too.
+- **State that outlives a connection** (clipboard bridge, audio backend, `SharedFrame`, layout, visibility, microphone and camera wishes, accepted certificate, Entra token) is carried across reconnects in `session/reconnect.rs`. New per-session state usually belongs there too.
 - **Engine types have no serde derives.** `profiles/file.rs` maps the TOML format to `Profile`, and `profiles/rdpfile.rs` maps `.rdp` files.
 
 ## Performance
@@ -50,6 +50,7 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 | New session → UI notice | `SessionEvent` (`session/mod.rs`), handled in `ui/remote/controller.rs` |
 | Connector config, channels, TLS, NLA | `session/connect/`: the sequence and channels in `mod.rs`, what the client announces in `config.rs`, failure messages in `errors.rs` |
 | Certificate trust | `session/connect/trust.rs`, `ui/remote/dialogs.rs` |
+| Microsoft Entra ID sign-in | `session/entra.rs` (token, assertion), `session/entra/redirect.rs` (handler registration, the browser's hand-over; `--entra-redirect` in `cli.rs`), the exchange in `session/connect/mod.rs`, the dialog in `ui/remote/dialogs.rs`, the kept sign-in in `ui/connect/signin.rs` |
 | Reconnect policy, error classification | `session/reconnect.rs` |
 | Graphics pipeline client and failures | `session/graphics/pipeline.rs`, `session/graphics/fallback.rs`; tile reuse across reconnects in `session/graphics/tile_cache.rs` |
 | Frame buffers (heap, udmabuf, GBM) | `session/graphics/frame_memory.rs`; texture building in `ui/remote/texture.rs` |
@@ -73,7 +74,7 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 - **Set `support_dyn_vc_gfx_protocol` only when the `GraphicsPipelineClient` channel is registered,** or the desktop stays blank.
 - **Audio and microphone need an `Rdpdr` channel** attached; Windows opens audio channels only if the client offers device redirection. `drives::channel` builds it: it serves the shared folders, or announces no devices when there are none.
 - **During reactivation, only I/O-channel PDUs go to the activation sequence;** everything else goes to `ActiveStage::process`. Input that arrives meanwhile is held and sent afterwards.
-- **The trust decision happens after TLS and before CredSSP or Client Info.** `ironrdp_tls::upgrade` accepts any certificate, so no credentials may be sent before `session/connect/trust.rs` decides.
+- **The trust decision happens after TLS and before CredSSP, the Entra assertion or Client Info.** `ironrdp_tls::upgrade` accepts any certificate, so no credentials may be sent before `session/connect/trust.rs` decides.
 - **The clipboard bridge and audio backend are created once per session,** and `Clipboard::channel()` and `SharedPlayback::static_channel()` are called for each new connector.
 - **Display Control often opens only after logon.** Resize requests wait for it (`session/resize.rs`).
 - **Session header buttons must not take focus on click,** or keys stop reaching the remote computer. Pack them with `header::pack_button`.

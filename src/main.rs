@@ -24,6 +24,15 @@ fn main() -> glib::ExitCode {
             println!("remotini {}", env!("CARGO_PKG_VERSION"));
             return glib::ExitCode::SUCCESS;
         }
+        Ok(cli::Command::EntraRedirect(address)) => {
+            return match session::deliver_entra_redirect(&address) {
+                Ok(()) => glib::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("remotini: {error:#}");
+                    glib::ExitCode::FAILURE
+                }
+            };
+        }
         Ok(cli::Command::List) => {
             for name in cli::saved_names() {
                 println!("{name}");

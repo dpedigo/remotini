@@ -50,7 +50,7 @@ pub(super) struct Mount {
 impl Mount {
     /// Mounts `files` at this process's mount point.
     pub(super) fn create(files: Arc<RemoteFiles>) -> io::Result<Self> {
-        let root = mount_root()?;
+        let root = crate::storage::runtime_dir()?;
         remove_stale_mounts(&root);
         let path = root.join(format!("clipboard-{}", std::process::id()));
         // A leftover of this very pid is as stale as any other. A dead mount fails `stat` (`ENOTCONN`).
@@ -98,19 +98,6 @@ impl Drop for Mount {
         drop(self.session.take());
         let _ = fs::remove_dir(&self.path);
     }
-}
-
-/// `$XDG_RUNTIME_DIR/remotini`, created when missing.
-fn mount_root() -> io::Result<PathBuf> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|dir| !dir.is_empty())
-        .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?;
-    let root = Path::new(&runtime).join("remotini");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&root)?;
-    Ok(root)
 }
 
 /// Unmounts and removes the `clipboard-<pid>` directories in `root` whose process is gone.

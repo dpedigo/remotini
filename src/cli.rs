@@ -22,6 +22,7 @@ Options:
                    or asking for it. Other users on this computer can see it in the process list
   --password-stdin Read that password from standard input instead (one line, from a pipe)
   --login-screen   Connect without credentials and sign in on the remote login screen
+  --entra          Sign in with Microsoft Entra ID, in the browser (the computer's name as HOST)
   --monitors WHICH Local monitors to use, one window and remote monitor each: single (the
                    default), all, or connector names separated by commas (DP-1,HDMI-A-1)
   --fullscreen     Open the session windows full screen, each on its monitor
@@ -65,8 +66,8 @@ pub struct LaunchOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub username: Option<String>,
-    /// Sign in on the remote login screen.
-    pub login_screen: bool,
+    /// How to sign in: `--login-screen` or `--entra`.
+    pub sign_in: Option<SignIn>,
     pub monitors: Option<Monitors>,
     pub fullscreen: Option<bool>,
     /// Folders to share, in addition to the connection's.
@@ -81,7 +82,7 @@ impl Overrides {
     pub fn apply(&self, profile: &mut Profile) {
         let Self {
             username,
-            login_screen,
+            sign_in,
             monitors,
             fullscreen,
             share,
@@ -89,8 +90,8 @@ impl Overrides {
         if let Some(username) = username {
             profile.username.clone_from(username);
         }
-        if *login_screen {
-            profile.sign_in = SignIn::LoginScreen;
+        if let Some(sign_in) = *sign_in {
+            profile.sign_in = sign_in;
         }
         if let Some(monitors) = monitors {
             profile.monitors.clone_from(monitors);
@@ -126,6 +127,9 @@ pub enum Command {
     Version,
     /// Print the saved connections' names.
     List,
+    /// Hand a Microsoft Entra ID sign-in address to the session waiting for it. The browser runs
+    /// this (`--entra-redirect ADDRESS`, from the desktop file Remotini registers); not in `USAGE`.
+    EntraRedirect(String),
 }
 
 /// How to start the app, before the target is looked up and standard input is read.
@@ -181,6 +185,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         let options = &mut run.options;
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
+            "--entra-redirect" => {
+                let address = value("an address")?;
+                if let Some((first, _)) = &alone {
+                    return Err(format!("{first} and {flag} can't be combined"));
+                }
+                alone = Some(("--entra-redirect", Command::EntraRedirect(address)));
+                continue;
+            }
             "--version" | "--list" => {
                 no_value()?;
                 if let Some((first, _)) = &alone {
@@ -205,7 +217,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             "--login-screen" => {
                 no_value()?;
-                options.overrides.login_screen = true;
+                options.overrides.sign_in = Some(SignIn::LoginScreen);
+            }
+            "--entra" => {
+                no_value()?;
+                options.overrides.sign_in = Some(SignIn::Entra);
             }
             "--monitors" => {
                 const WHAT: &str = "single, all or connector names";
@@ -251,6 +267,21 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     }
     if run.options.password.is_some() && run.password_stdin {
         return Err("--password and --password-stdin can't be combined".to_owned());
+    }
+    let password_flag = if run.password_stdin {
+        Some("--password-stdin")
+    } else {
+        run.options.password.as_ref().map(|_| "--password")
+    };
+    let without_password = match run.options.overrides.sign_in {
+        Some(SignIn::LoginScreen) => Some("--login-screen"),
+        Some(SignIn::Entra) => Some("--entra"),
+        Some(SignIn::Password) | None => None,
+    };
+    if let (Some(password), Some(sign_in)) = (password_flag, without_password) {
+        return Err(format!(
+            "{password} and {sign_in} can't be combined: {sign_in} uses no password"
+        ));
     }
     if run.options.connect && run.target.is_none() {
         return Err("--connect needs a connection name, .rdp file or host".to_owned());
@@ -434,6 +465,14 @@ mod tests {
     }
 
     #[test]
+    fn the_last_sign_in_option_wins() {
+        let entra = run(&["--login-screen", "--entra", "pc"]);
+        assert_eq!(entra.options.overrides.sign_in, Some(SignIn::Entra));
+        let screen = run(&["--entra", "--login-screen", "pc"]);
+        assert_eq!(screen.options.overrides.sign_in, Some(SignIn::LoginScreen));
+    }
+
+    #[test]
     fn flags_without_values_refuse_one() {
         assert_eq!(
             error(&["--connect=yes", "h"]),
@@ -448,6 +487,14 @@ mod tests {
         assert!(matches!(args(&["--connect", "-h"]), Ok(Command::Help)));
         assert!(matches!(args(&["--version"]), Ok(Command::Version)));
         assert!(matches!(args(&["--list"]), Ok(Command::List)));
+        assert!(matches!(
+            args(&["--entra-redirect", "ms-appx-web://x?state=s"]),
+            Ok(Command::EntraRedirect(address)) if address == "ms-appx-web://x?state=s"
+        ));
+        assert_eq!(
+            error(&["--entra-redirect", "a", "host"]),
+            "--entra-redirect takes no other arguments"
+        );
         assert_eq!(
             error(&["--list", "host"]),
             "--list takes no other arguments"
@@ -468,6 +515,11 @@ mod tests {
         assert!(error(&["a", "b"]).starts_with("Only one"));
         assert!(error(&[""]).contains("empty"));
         assert!(error(&["--password", "x", "--password-stdin", "h"]).contains("can't be combined"));
+        assert_eq!(
+            error(&["--entra", "--password", "x", "h"]),
+            "--password and --entra can't be combined: --entra uses no password"
+        );
+        assert!(error(&["--password-stdin", "--login-screen", "h"]).contains("can't be combined"));
         assert!(error(&["--monitors", ""]).starts_with("--monitors expects"));
     }
 
@@ -578,7 +630,7 @@ mod tests {
 
         let overrides = Overrides {
             username: Some("alice".into()),
-            login_screen: true,
+            sign_in: Some(SignIn::LoginScreen),
             monitors: Some(Monitors::All),
             fullscreen: Some(false),
             share: vec!["/a/Docs".into(), "/b/Docs".into()],

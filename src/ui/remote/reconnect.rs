@@ -19,7 +19,7 @@ fn status_label(status: ReconnectStatus, remaining: Duration) -> Option<String> 
         }
         ReconnectStatus::Offline => Some("Waiting for the network".to_owned()),
         ReconnectStatus::Connecting => Some("Connecting".to_owned()),
-        ReconnectStatus::Stopped => None,
+        ReconnectStatus::Stopped | ReconnectStatus::Locked => None,
     }
 }
 
@@ -133,20 +133,21 @@ impl ReconnectOverlay {
     /// Enter or Space at the moment of a drop must not act. `with_actions` shows the buttons.
     pub fn show(&self, status: ReconnectStatus, reason: &str, with_actions: bool) -> bool {
         self.stop_countdown();
-        let stopped = status == ReconnectStatus::Stopped;
+        let stopped = matches!(status, ReconnectStatus::Stopped | ReconnectStatus::Locked);
         let icon = match status {
             ReconnectStatus::Offline => Some("network-offline-symbolic"),
             // In both Adwaita and Breeze; Breeze has no network-error-symbolic.
             ReconnectStatus::Stopped => Some("computer-fail-symbolic"),
+            ReconnectStatus::Locked => Some("system-lock-screen-symbolic"),
             ReconnectStatus::Waiting(_) | ReconnectStatus::Connecting => None,
         };
         self.spinner.set_visible(icon.is_none());
         self.icon.set_visible(icon.is_some());
         self.icon.set_icon_name(icon);
-        self.title.set_label(if stopped {
-            "Connection lost"
-        } else {
-            "Reconnecting…"
+        self.title.set_label(match status {
+            ReconnectStatus::Locked => "Session locked",
+            ReconnectStatus::Stopped => "Connection lost",
+            _ => "Reconnecting…",
         });
         let remaining = match status {
             ReconnectStatus::Waiting(delay) => delay,
@@ -230,5 +231,6 @@ mod tests {
             Some("Waiting for the network")
         );
         assert_eq!(status_label(ReconnectStatus::Stopped, Duration::ZERO), None);
+        assert_eq!(status_label(ReconnectStatus::Locked, Duration::ZERO), None);
     }
 }

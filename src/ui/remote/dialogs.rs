@@ -1,12 +1,14 @@
-//! The session's dialogs: certificate trust and "Connection ended". Each returns a typed answer,
-//! so response ids never leave this file.
+//! The session's dialogs: certificate trust, Microsoft Entra ID sign-in and "Connection ended".
+//! Each returns a typed answer, so response ids never leave this file.
 
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 
-use crate::session::{CertificateDecision, CertificateInfo, CertificateTrust};
+use crate::session::{CertificateDecision, CertificateInfo, CertificateTrust, is_entra_redirect};
+use crate::ui::widgets;
 
 const CANCEL: &str = "cancel";
+const CONTINUE: &str = "continue";
 const ONCE: &str = "once";
 const TRUST: &str = "trust";
 const CLOSE: &str = "close";
@@ -37,6 +39,93 @@ fn decision_for(response: &str) -> CertificateDecision {
         TRUST => CertificateDecision::AcceptAndRemember,
         _ => CertificateDecision::Reject,
     }
+}
+
+/// The Microsoft Entra ID sign-in: opens the sign-in page in the browser and waits. The browser
+/// hands the address it ends at to Remotini, and the controller closes the dialog; where it can't,
+/// the user pastes that address here. Cloning is cheap, as for [`CertificateDialog`].
+#[derive(Clone)]
+pub struct EntraSignInDialog {
+    dialog: adw::AlertDialog,
+    address: adw::EntryRow,
+    url: String,
+}
+
+impl EntraSignInDialog {
+    /// `problem` says why the sign-in is asked again.
+    pub fn new(url: String, problem: Option<&str>) -> Self {
+        let explanation = "Sign in on the page that opens in your browser. When the browser asks \
+             whether to open the link with Remotini, allow it, and this dialog closes by itself.\n\n\
+             If nothing happens at the end, copy the address that starts with ms-appx-web:// \
+             from the browser's developer tools (Network) and paste it here.";
+        let address = adw::EntryRow::builder()
+            .title("Address from the browser")
+            .build();
+        let (dialog, list) = widgets::entry_alert(
+            "Sign in with Microsoft Entra ID",
+            &problem.map_or_else(
+                || explanation.to_owned(),
+                |problem| format!("{problem}\n\n{explanation}"),
+            ),
+            (CONTINUE, "Continue"),
+            &address,
+            is_entra_redirect,
+        );
+        let reopen = gtk::Button::builder()
+            .label("Open Sign-in Page Again")
+            .halign(gtk::Align::Center)
+            .css_classes(["pill"])
+            .build();
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .build();
+        content.append(&list);
+        content.append(&reopen);
+        dialog.set_extra_child(Some(&content));
+        dialog.set_focus(Some(&address));
+
+        // The dialog owns the button: capturing it strongly would keep both alive forever.
+        reopen.connect_clicked(glib::clone!(
+            #[weak]
+            dialog,
+            #[strong]
+            url,
+            move |_| open_page(&url, dialog.root())
+        ));
+        Self {
+            dialog,
+            address,
+            url,
+        }
+    }
+
+    /// Opens the page, shows the dialog and waits for the address. `None` when cancelled or
+    /// [`Self::force_close`]d.
+    pub async fn ask(&self, parent: Option<&impl IsA<gtk::Widget>>) -> Option<String> {
+        open_page(&self.url, parent.and_then(WidgetExt::root));
+        let response = self.dialog.clone().choose_future(parent);
+        (response.await == CONTINUE).then(|| self.address.text().trim().to_owned())
+    }
+
+    pub fn force_close(&self) {
+        self.dialog.force_close();
+    }
+
+    /// Whether `other` is a clone of this dialog.
+    pub fn is(&self, other: &Self) -> bool {
+        self.dialog == other.dialog
+    }
+}
+
+/// Opens the Entra sign-in page in the browser, on behalf of `root`'s window.
+fn open_page(url: &str, root: Option<gtk::Root>) {
+    let window = root.and_then(|root| root.downcast::<gtk::Window>().ok());
+    gtk::UriLauncher::new(url).launch(window.as_ref(), None::<&gio::Cancellable>, |result| {
+        if let Err(error) = result {
+            tracing::warn!(%error, "opening the Entra sign-in page failed");
+        }
+    });
 }
 
 /// Shows why the session ended and waits for the user to dismiss it.

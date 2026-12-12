@@ -7,6 +7,43 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::glib;
 
+/// An alert that asks for one entry: Cancel, and `confirm` (its response id and label), which is
+/// the default and is enabled only while `valid` accepts the entry's text. Enter in `entry`
+/// confirms. `entry` is in the returned boxed list; the caller adds the list to the dialog (as its
+/// extra child, or inside it) and focuses `entry`. Cancel's response id is `"cancel"`.
+pub fn entry_alert(
+    heading: &str,
+    body: &str,
+    (confirm, label): (&'static str, &str),
+    entry: &impl IsA<adw::EntryRow>,
+    valid: impl Fn(&str) -> bool + 'static,
+) -> (adw::AlertDialog, gtk::ListBox) {
+    const CANCEL: &str = "cancel";
+    let dialog = adw::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .close_response(CANCEL)
+        .default_response(confirm)
+        .build();
+    dialog.add_responses(&[(CANCEL, "Cancel"), (confirm, label)]);
+    dialog.set_response_appearance(confirm, adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled(confirm, false);
+
+    let entry = entry.upcast_ref::<adw::EntryRow>();
+    entry.set_activates_default(true);
+    entry.connect_changed(glib::clone!(
+        #[weak]
+        dialog,
+        move |entry| dialog.set_response_enabled(confirm, valid(&entry.text()))
+    ));
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list.append(entry);
+    (dialog, list)
+}
+
 /// A row that `button` activates: clicking anywhere on the row presses it. The caller adds
 /// `button` to the row (as a suffix).
 ///

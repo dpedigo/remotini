@@ -96,6 +96,9 @@ pub fn import(text: &str, local_monitors: &[String]) -> Option<Imported> {
     if int_of("enablecredsspsupport") == Some(0) {
         profile.sign_in = SignIn::LoginScreen;
     }
+    if int_of("enablerdsaadauth") == Some(1) {
+        profile.sign_in = SignIn::Entra;
+    }
 
     profile.fullscreen = int_of("screen mode id") == Some(2);
     // Remotini can't span one window over several monitors; a window per monitor is the closest.
@@ -296,8 +299,14 @@ pub fn export(profile: &Profile, local_monitors: &[String]) -> Vec<u8> {
         "autoreconnect max retries",
         i64::from(profile.reconnect.minutes * RETRIES_PER_MINUTE),
     );
-    if profile.sign_in == SignIn::LoginScreen {
-        props.insert("enablecredsspsupport", 0);
+    match profile.sign_in {
+        SignIn::Password => {}
+        SignIn::LoginScreen => {
+            props.insert("enablecredsspsupport", 0);
+        }
+        SignIn::Entra => {
+            props.insert("enablerdsaadauth", 1);
+        }
     }
     let link = match profile.visual_effects {
         VisualEffects::Automatic => 7,
@@ -457,6 +466,17 @@ mod tests {
         );
         assert_eq!(with_port("fe80::1", Some(4000)), "[fe80::1]:4000");
         assert_eq!(with_port("h", Some(3389)), "h");
+    }
+
+    #[test]
+    fn entra_sign_in_round_trips() {
+        let p = import("full address:s:pc-42\nenablerdsaadauth:i:1\n", LOCAL)
+            .unwrap()
+            .profile;
+        assert_eq!(p.sign_in, SignIn::Entra);
+        let text = decode(&export(&p, LOCAL));
+        assert!(text.contains("enablerdsaadauth:i:1\r\n"));
+        assert_eq!(import(&text, LOCAL).unwrap().profile.sign_in, SignIn::Entra);
     }
 
     #[test]

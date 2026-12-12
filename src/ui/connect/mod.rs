@@ -22,6 +22,7 @@ use self::form::{
 };
 use self::list::{ConnectionList, connections_page};
 use crate::cli::{LaunchOptions, Target};
+use crate::profiles::secrets::Secret;
 use crate::profiles::{ProfileStore, Saved};
 use crate::session::Password;
 
@@ -311,13 +312,16 @@ impl ConnectWindow {
                 }
             }
         ));
-        self.general.forget_password.connect_clicked(glib::clone!(
+        self.general.forget_secret.connect_clicked(glib::clone!(
             #[weak(rename_to = this)]
             self,
             move |_| {
+                let Some(secret) = this.saved_secret() else {
+                    return;
+                };
                 glib::spawn_future_local(async move {
-                    if this.forget_password().await {
-                        this.toast("The saved password was removed");
+                    if this.forget_secret(secret).await {
+                        this.toast(&format!("The saved {} was removed", secret.noun()));
                     }
                 });
             }
@@ -353,12 +357,18 @@ impl ConnectWindow {
             .is_some_and(|tag| tag == FORM_TAG)
     }
 
-    /// Whether the connection the form edits has a password in the keyring.
-    fn password_saved(&self) -> bool {
+    /// Whether the connection the form edits has `secret` in the keyring.
+    fn secret_saved(&self, secret: Secret) -> bool {
         self.editing
             .borrow()
             .as_ref()
-            .is_some_and(|saved| saved.profile.password_saved)
+            .is_some_and(|saved| saved.profile.secret_saved(secret))
+    }
+
+    /// The secret in the keyring that the form's sign-in choice uses, if there is one.
+    fn saved_secret(&self) -> Option<Secret> {
+        let secret = self.general.sign_in.get().secret()?;
+        self.secret_saved(secret).then_some(secret)
     }
 
     fn toast(&self, message: &str) {

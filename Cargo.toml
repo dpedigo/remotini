@@ -68,8 +68,20 @@ toml = "1.2"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 # Without tokio: `zbus` drives its D-Bus connections itself, so the UI awaits keyring calls directly.
 oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
+# Microsoft Entra ID sign-in (session/entra.rs). HTTPS goes through ironrdp-tls's rustls
+# configuration, so no second crypto provider is pulled in.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+# The proof-of-possession key and the signed assertion. The version sspi already uses.
+picky = { version = "=7.0.0-rc.31", default-features = false, features = ["jose"] }
+serde_json = "1"
+url = "2"
+base64 = "0.23"
+getrandom = "0.3"
+zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
+# Builds a reqwest answer in session/entra.rs tests; reqwest already depends on it.
+http = "1"
 tempfile = "3.27"
 # Paused time for the reconnect timing tests.
 tokio = { version = "1", features = ["test-util"] }

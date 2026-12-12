@@ -1,18 +1,50 @@
 //! Where Remotini keeps its files, and how it writes them. No GTK.
 
+use std::io;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
 
-/// `$XDG_CONFIG_HOME/remotini`, falling back to `~/.config/remotini`. A relative or empty
-/// `XDG_CONFIG_HOME` is ignored, as the XDG spec requires. `None` without either.
+/// `$XDG_CONFIG_HOME/remotini`, falling back to `~/.config/remotini`. `None` without either.
 pub fn config_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+    Some(xdg_dir("XDG_CONFIG_HOME", ".config")?.join("remotini"))
+}
+
+/// `$XDG_DATA_HOME`, falling back to `~/.local/share`: the user's data directory, not Remotini's.
+/// `None` without either.
+pub fn data_home() -> Option<PathBuf> {
+    xdg_dir("XDG_DATA_HOME", ".local/share")
+}
+
+/// `$XDG_RUNTIME_DIR/remotini`, created when missing, and private to the user (0700).
+///
+/// # Errors
+///
+/// `XDG_RUNTIME_DIR` isn't set, or the directory can't be made or isn't the user's.
+pub fn runtime_dir() -> io::Result<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("remotini"))
+        .filter(|dir| dir.is_absolute())
+        .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is not set"))?
+        .join("remotini");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    // Also when it existed: fails if it belongs to someone else.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// `$VAR` if it is an absolute path, else `~/FALLBACK`. A relative or empty `$VAR` is ignored, as
+/// the XDG spec requires.
+fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(fallback)))
 }
 
 /// Writes through a temporary file next to `path`, then renames it over `path`.
@@ -44,7 +76,7 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
 pub fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
     };
     toml::from_str(&text)

@@ -9,8 +9,8 @@ On Wayland, apps can't place windows or span one window across monitors. Remotin
 - **Multi-monitor:** one window per local monitor (all of them, or the ones chosen), following the physical arrangement in full screen.
 - **Live resize:** the remote desktop follows the window size.
 - **Graphics pipeline** with H.264, ClearCodec and RemoteFX Progressive, falling back to classic graphics if the pipeline keeps failing.
-- **Low overhead:** the GPU shows the remote desktop straight from shared memory, without copying each frame, and graphics pause while no session window is visible.
-- **Sign-in** with NLA (username and password), or on the remote login screen (TLS only).
+- **Low overhead:** little CPU and power use; graphics pause while no session window is visible.
+- **Sign-in** with NLA (username and password), on the remote login screen (TLS only), or with Microsoft Entra ID in the browser.
 - **Server certificates** checked against the system trust store, then trusted on first use and pinned.
 - **Saved connections**, with passwords in the system keyring, and `.rdp` import and export.
 - **Clipboard** (text and images) and **audio** playback. Files copied in a file manager on this computer can be pasted on the remote one, and files copied in File Explorer on the remote computer can be pasted in a file manager here (they are read from the remote computer as the file manager copies them). Files in both directions need a Wayland compositor with data-control (KDE Plasma, Sway, Hyprland; not GNOME). Files from the remote computer also need FUSE: `fusermount3` and `/dev/fuse`.
@@ -58,6 +58,7 @@ remotini --list | --version | --help
 | `--password PASSWORD` | Password for this connection, instead of the saved one or a prompt. Visible to other users in the process list |
 | `--password-stdin` | Reads the password from standard input (one line, from a pipe) |
 | `--login-screen` | Connects without credentials; sign in on the remote login screen |
+| `--entra` | Signs in with Microsoft Entra ID, in the browser |
 | `--monitors WHICH` | `single` (default: one window, one remote monitor), `all`, or connector names such as `DP-1,HDMI-A-1` |
 | `--fullscreen`, `--windowed` | Opens the session windows full screen, each on its monitor, or as normal windows |
 | `--share FOLDER` | Shares the folder with the remote computer, as a drive named after it. Can be given more than once |
@@ -88,6 +89,7 @@ The remote computer is told the keyboard layout active when the session connects
 
 ### Connection settings
 
+- **Sign in with** (General): Password, Remote login screen, or Microsoft Entra ID. Entra ID is for computers joined to Microsoft Entra ID that allow Entra sign-in for Remote Desktop. The host must be the computer's name, not its IP address, and the username (`user@domain`), if given, picks the account. When connecting, Remotini opens the sign-in page in the browser. When the browser asks whether to open the link with Remotini, allow it. Remotini registers itself for these links (`remotini-entra.desktop` in `~/.local/share/applications`). If the browser doesn't offer Remotini, copy the `ms-appx-web://…` address from the browser's developer tools (Network) into Remotini's dialog. The sign-in lasts for the session, reconnects included. With **Stay signed in**, a saved connection keeps it in the system keyring, and later connections skip the browser until Microsoft asks for a new sign-in.
 - **Send system shortcuts** (Advanced): when Super, Alt+Tab and similar keys go to the remote computer: in full screen only (default), always, or never. The keyboard button in the header bar switches it during a session.
 - **Prevent screen lock** (Advanced): keeps the remote computer from locking or showing you as away.
 - **Microphone** and **Camera** (Advanced): offer a local device to the remote computer. Both start off in every session; the header bar's device buttons turn them on and pick the device. When a remote app asks for a device that is off, a notification offers to turn it on. While off, the remote computer gets silence or black frames. With "System default", a camera a remote app is using stays until the app stops using it, even if the default changes; the microphone follows the default at once. If a device is unplugged or stops working, its button says why, the remote computer gets silence or black frames, and the device is opened again once it is back.
@@ -95,7 +97,7 @@ The remote computer is told the keyboard layout active when the session connects
 - **Monitors** (Display): a single monitor, all of them, or chosen ones, saved by connector name. Chosen monitors that aren't connected are skipped.
 - **Visual effects** (Display): Automatic lets Windows choose for the network; Full, Balanced, Minimal and Custom set them.
 
-Saved connections are TOML files in `~/.config/remotini/connections/`, and accepted certificates are in `~/.config/remotini/known_hosts.toml`. Passwords are never written to files or exported; with "Remember password" they go to the system keyring.
+Saved connections are TOML files in `~/.config/remotini/connections/`, and accepted certificates are in `~/.config/remotini/known_hosts.toml`. Passwords are never written to files or exported; with "Remember password" they go to the system keyring, as do Entra ID sign-ins when "Stay signed in" enabled.
 
 ### .rdp files
 
@@ -106,7 +108,6 @@ Import from the connections page's menu or with `remotini FILE.rdp`; export from
 | Variable | Effect |
 | --- | --- |
 | `REMOTINI_LOG` | Log filter, in [tracing filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax (default `info`). Logs go to standard error |
-| `REMOTINI_STATS_INTERVAL` | Seconds between graphics statistics log lines (default 60) |
 | `REMOTINI_FRAME_BUFFERS` | Frame memory: `auto` (default), `udmabuf`, `gbm` or `memory`. Use `memory` if a graphics driver shows a broken picture |
 
 ```sh

@@ -11,12 +11,17 @@ mod connect;
 mod connected;
 mod devices;
 mod drives;
+mod entra;
 mod graphics;
 mod layout;
 mod reconnect;
 mod resize;
 
 pub use drives::{SharedFolder, check_path as check_shared_path};
+pub use entra::{
+    computer_name as entra_computer_name, deliver as deliver_entra_redirect,
+    is_redirect as is_entra_redirect,
+};
 pub use graphics::frame_memory::{FrameMemory, LINEAR, XB24};
 pub use graphics::framebuffer::{FrameDamage, FrameUpdate, Rect, SharedFrame, TakeCost};
 pub use graphics::stats::{Reporter, Timing};
@@ -53,8 +58,13 @@ pub struct ConnectParams {
     pub username: String,
     pub password: Password,
     pub domain: Option<String>,
-    /// Connect with TLS only (no NLA) and empty credentials, so the server shows its own login screen.
-    pub login_screen: bool,
+    pub authentication: Authentication,
+    /// With [`Authentication::Entra`]: a refresh token kept from an earlier session, renewed
+    /// instead of signing in in the browser.
+    pub entra_refresh_token: Option<Password>,
+    /// With [`Authentication::Entra`]: report each refresh token Entra issues
+    /// ([`SessionEvent::EntraSignInKept`]), so the sign-in can be kept.
+    pub keep_entra_sign_in: bool,
     /// Initial desktop size in physical pixels.
     pub desktop_size: (u16, u16),
     /// Desktop scale factor in percent (100 = no scaling).
@@ -98,7 +108,9 @@ impl ConnectParams {
             username: "u".into(),
             password: Password("p".into()),
             domain: None,
-            login_screen: false,
+            authentication: Authentication::Password,
+            entra_refresh_token: None,
+            keep_entra_sign_in: false,
             desktop_size: (1280, 720),
             scale_factor: 100,
             clipboard: false,
@@ -114,6 +126,19 @@ impl ConnectParams {
             keyboard_layout: None,
         }
     }
+}
+
+/// How the session signs in on the remote computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authentication {
+    /// Network level authentication (CredSSP) with the user name and password.
+    Password,
+    /// TLS only (no NLA) and empty credentials, so the server shows its own login screen.
+    LoginScreen,
+    /// Microsoft Entra ID (RDS AAD): signing in in the browser, asked for with
+    /// [`SessionEvent::EntraSignIn`]. The user name, if it is a UPN, suggests the account; the
+    /// password is not used.
+    Entra,
 }
 
 /// Which visual effects the remote session uses (the "Visual effects" setting).
@@ -325,6 +350,9 @@ pub enum ReconnectStatus {
     Connecting,
     /// Gave up, or reconnecting is off: waits for `RetryNow` or `Disconnect`.
     Stopped,
+    /// The remote session locked and Windows disconnected it: waits, as [`Self::Stopped`] does,
+    /// for `RetryNow`, which signs in again, or `Disconnect`.
+    Locked,
 }
 
 /// A server certificate the user has to decide on.
@@ -395,6 +423,25 @@ pub enum SessionEvent {
         status: ReconnectStatus,
         /// Why the connection was lost, or why the previous attempt failed.
         reason: String,
+    },
+    /// Microsoft Entra ID sign-in needs the browser: open `url`, where the user signs in. At the
+    /// end the browser hands the address it was sent to back to the session by itself, and
+    /// `settled` closes. Where it can't, send `reply` that address, pasted by the user. Sent before
+    /// connecting, and before a reconnect when the token can't be renewed. `problem` says why it is
+    /// asked again. A dropped `reply` cancels the sign-in, which ends the session. Check a paste
+    /// with [`is_entra_redirect`] before replying.
+    EntraSignIn {
+        url: String,
+        problem: Option<String>,
+        reply: async_channel::Sender<String>,
+        /// Closes when the session no longer waits for this answer: close the dialog then.
+        settled: async_channel::Receiver<()>,
+    },
+    /// Entra issued a refresh token, which keeps the sign-in for a later session. Sent only with
+    /// [`ConnectParams::keep_entra_sign_in`], after every browser sign-in and renewal: Entra
+    /// replaces the refresh token each time.
+    EntraSignInKept {
+        refresh_token: Password,
     },
     /// What a microphone or camera is doing, sent whenever that changes.
     Capture(CaptureActivity),
@@ -546,7 +593,9 @@ fn run_thread(
 /// each step announced with [`SessionEvent::Reconnecting`], until the configured time runs out. The
 /// outage ends only once a reconnected session stayed up for a while, so a server that accepts and
 /// drops at once still runs out of time. Then, or at once with reconnecting off, the session stops
-/// trying and waits for [`SessionCommand::RetryNow`] (a new outage) or `Disconnect`.
+/// trying and waits for [`SessionCommand::RetryNow`] (a new outage) or `Disconnect`. A session
+/// that locked ([`reconnect::SessionLocked`]) waits so at once: reconnecting by itself would undo
+/// the lock.
 ///
 /// A graphics pipeline failure (see [`fallback`]) gets a new connection at once; a second one within
 /// ten minutes gets one with classic graphics, which the session then keeps. The clipboard bridge,
@@ -590,15 +639,25 @@ async fn run_session(
                 } else {
                     None
                 };
+                let stopped = current.stopped_status();
                 match delay {
                     Some(delay) => tracing::info!(?delay, %reason, "reconnecting"),
+                    None if stopped == ReconnectStatus::Locked => {
+                        tracing::info!("the remote session locked; reconnecting when asked");
+                    }
                     None if params.reconnect.enabled => {
                         tracing::warn!(%reason, "giving up on reconnecting until asked");
                     }
                     None => tracing::info!(%reason, "connection lost; reconnecting is off"),
                 }
-                match reconnect::wait_to_retry(delay, &mut commands, &mut carry.desired, announce)
-                    .await
+                match reconnect::wait_to_retry(
+                    delay,
+                    stopped,
+                    &mut commands,
+                    &mut carry.desired,
+                    announce,
+                )
+                .await
                 {
                     reconnect::Waited::Cancelled => {
                         tracing::info!("disconnect requested while waiting to reconnect");
@@ -636,6 +695,7 @@ async fn run_session(
                 Ok(connect::Outcome::CertificateRejected) => {
                     return Ok("Certificate not trusted".to_owned());
                 }
+                Ok(connect::Outcome::SignInCancelled) => return Ok("Sign-in cancelled".to_owned()),
                 // Only a failed *re*connect attempt is retried; the first connection reports as
                 // usual.
                 Err(error) if reason.is_some() && reconnect::is_network_drop(&error) => {
@@ -683,6 +743,14 @@ async fn run_session(
                 let reason = format!("{error:#}");
                 tracing::warn!(%reason, "connection lost");
                 lost = Some(reason);
+            }
+            Err(error) if error.is::<reconnect::SessionLocked>() => {
+                lost = Some("Reconnect to sign in again.".to_owned());
+                outage
+                    .get_or_insert_with(|| {
+                        reconnect::Outage::new(tokio::time::Instant::now(), limit)
+                    })
+                    .lock();
             }
             result => return result,
         }

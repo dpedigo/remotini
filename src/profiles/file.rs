@@ -38,6 +38,8 @@ pub(super) struct ProfileFile {
     camera_device: Option<String>,
     shortcuts: ShortcutMode,
     password_saved: bool,
+    stay_signed_in: bool,
+    sign_in_saved: bool,
     reconnect: ReconnectFile,
     prevent_lock: bool,
     /// Only with `visual_effects = "custom"`.
@@ -74,6 +76,8 @@ impl From<&Profile> for ProfileFile {
             prevent_lock,
             shared_folders,
             password_saved,
+            stay_signed_in,
+            sign_in_saved,
         } = profile;
         let (monitors, chosen_monitors) = match monitors {
             Monitors::Single => (MonitorsFile::Single, Vec::new()),
@@ -104,6 +108,8 @@ impl From<&Profile> for ProfileFile {
             camera_device: device_id(camera_device),
             shortcuts: *shortcuts,
             password_saved: *password_saved,
+            stay_signed_in: *stay_signed_in,
+            sign_in_saved: *sign_in_saved,
             reconnect: (*reconnect).into(),
             prevent_lock: *prevent_lock,
             effects,
@@ -131,6 +137,8 @@ impl From<ProfileFile> for Profile {
             camera_device,
             shortcuts,
             password_saved,
+            stay_signed_in,
+            sign_in_saved,
             reconnect,
             prevent_lock,
             effects,
@@ -178,6 +186,8 @@ impl From<ProfileFile> for Profile {
                 .filter_map(SharedFolderFile::into_folder)
                 .collect(),
             password_saved,
+            stay_signed_in,
+            sign_in_saved,
         }
     }
 }
@@ -359,6 +369,8 @@ microphone_device = "alsa_input.usb-Mic_1234.analog-stereo"
 camera = true
 shortcuts = "remote"
 password_saved = true
+stay_signed_in = false
+sign_in_saved = false
 prevent_lock = true
 
 [reconnect]

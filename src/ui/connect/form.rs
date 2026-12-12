@@ -10,7 +10,8 @@ use gtk::glib;
 use super::folders::FolderRows;
 use super::{ConnectWindow, LIST_TAG};
 use crate::capture::DeviceKind;
-use crate::profiles::{Monitors, Profile, Saved, ShortcutMode, SignIn, parse_endpoint, secrets};
+use crate::profiles::secrets::{self, Secret};
+use crate::profiles::{Monitors, Profile, Saved, ShortcutMode, SignIn, parse_endpoint};
 use crate::session::{Effects, Reconnect, VisualEffects};
 use crate::ui::devices::DeviceRows;
 use crate::ui::remote;
@@ -92,6 +93,11 @@ const SIGN_IN_CHOICES: &[Choice<SignIn>] = &[
         SignIn::LoginScreen,
         "Remote login screen",
         "Sign in on the remote computer",
+    ),
+    choice(
+        SignIn::Entra,
+        "Microsoft Entra ID",
+        "Sign in in the browser",
     ),
 ];
 
@@ -262,9 +268,11 @@ pub(super) struct GeneralRows {
     pub(super) name: adw::EntryRow,
     pub(super) sign_in: ChoiceRow<SignIn>,
     pub(super) username: adw::EntryRow,
-    /// Shown only while a password is saved for the connection.
-    pub(super) saved_password: adw::ActionRow,
-    pub(super) forget_password: gtk::Button,
+    /// Shown only for Microsoft Entra ID.
+    pub(super) stay_signed_in: adw::SwitchRow,
+    /// Shown only while the keyring holds the password or sign-in the sign-in choice uses.
+    pub(super) saved_secret: adw::ActionRow,
+    pub(super) forget_secret: gtk::Button,
     /// "Delete connection", shown only for a saved connection.
     pub(super) delete_group: adw::PreferencesGroup,
     pub(super) delete: gtk::Button,
@@ -281,20 +289,27 @@ pub(super) fn general_page() -> (GeneralRows, gtk::ScrolledWindow) {
 
     let sign_in = ChoiceRow::new("Sign in with", "", SIGN_IN_CHOICES, SignIn::default());
     let username = adw::EntryRow::builder().title("Username").build();
-    let forget_password = gtk::Button::builder()
+    let stay_signed_in = adw::SwitchRow::builder()
+        .title("Stay signed in")
+        .subtitle(
+            "Keep the sign-in in the system keyring, so the next connection skips the browser",
+        )
+        .visible(false)
+        .build();
+    let forget_secret = gtk::Button::builder()
         .label("Forget")
         .valign(gtk::Align::Center)
         .build();
-    let saved_password = adw::ActionRow::builder()
-        .title("Saved password")
+    let saved_secret = adw::ActionRow::builder()
         .subtitle("Stored in the system keyring")
         .visible(false)
         .build();
-    saved_password.add_suffix(&forget_password);
+    saved_secret.add_suffix(&forget_secret);
     let sign_in_group = adw::PreferencesGroup::builder().title("Sign in").build();
     sign_in_group.add(&sign_in.row);
     sign_in_group.add(&username);
-    sign_in_group.add(&saved_password);
+    sign_in_group.add(&stay_signed_in);
+    sign_in_group.add(&saved_secret);
 
     // A button rather than a button row: assistive tools can press it (GTK exposes no action for
     // rows).
@@ -314,8 +329,9 @@ pub(super) fn general_page() -> (GeneralRows, gtk::ScrolledWindow) {
             name,
             sign_in,
             username,
-            saved_password,
-            forget_password,
+            stay_signed_in,
+            saved_secret,
+            forget_secret,
             delete_group,
             delete,
         },
@@ -657,13 +673,16 @@ impl ConnectWindow {
             reconnect,
             prevent_lock,
             shared_folders,
-            // Read from the saved connection: see `password_saved`.
+            stay_signed_in,
+            // Read from the saved connection: see `saved_secret`.
             password_saved: _,
+            sign_in_saved: _,
         } = profile;
         self.general.name.set_text(name);
         self.general.host.set_text(host);
         self.general.username.set_text(username);
         self.general.sign_in.set(*sign_in);
+        self.general.stay_signed_in.set_active(*stay_signed_in);
         self.update_sign_in_rows();
         self.show_monitors(monitors);
         self.display.fullscreen.set_active(*fullscreen);
@@ -793,18 +812,26 @@ impl ConnectWindow {
             },
             prevent_lock: self.advanced.prevent_lock.is_active(),
             shared_folders: self.advanced.folders.read(),
-            password_saved: self.password_saved(),
+            password_saved: self.secret_saved(Secret::Password),
+            stay_signed_in: self.general.stay_signed_in.is_active(),
+            sign_in_saved: self.secret_saved(Secret::EntraSignIn),
         }
     }
 
-    /// Shows the rows the sign-in choice uses: the user name and, when one is saved, the saved
-    /// password.
+    /// Shows the rows the sign-in choice uses: the user name (optional for Entra, where it suggests
+    /// the account), "Stay signed in" for Entra, and the saved password or sign-in.
     pub(super) fn update_sign_in_rows(&self) {
-        let with_password = self.general.sign_in.get() == SignIn::Password;
-        self.general.username.set_visible(with_password);
+        let sign_in = self.general.sign_in.get();
+        self.general.username.set_visible(sign_in.uses_username());
         self.general
-            .saved_password
-            .set_visible(with_password && self.password_saved());
+            .stay_signed_in
+            .set_visible(sign_in == SignIn::Entra);
+        let saved = self.saved_secret();
+        self.general.saved_secret.set_visible(saved.is_some());
+        if let Some(secret) = saved {
+            let title = format!("Saved {}", secret.noun());
+            self.general.saved_secret.set_title(&title);
+        }
     }
 
     /// Saves the form as the connection it edits (or a new one), then returns to the list. A saved
@@ -818,7 +845,12 @@ impl ConnectWindow {
             self.toast(message);
             return;
         }
-        let profile = self.read_profile();
+        let mut profile = self.read_profile();
+        // A sign-in the new settings don't keep is forgotten.
+        let forget_sign_in = profile.sign_in_saved && !profile.keeps_sign_in();
+        if forget_sign_in {
+            profile.sign_in_saved = false;
+        }
         let editing = self.editing.borrow().clone();
         let id = match store.save(editing.as_ref().map(|s| s.id.as_str()), &profile) {
             Ok(id) => id,
@@ -829,19 +861,27 @@ impl ConnectWindow {
             }
         };
         self.toast(&format!("Saved {}", profile.name));
+        if forget_sign_in {
+            let id = id.clone();
+            glib::spawn_future_local(async move {
+                if let Err(error) = secrets::forget(Secret::EntraSignIn, &id).await {
+                    tracing::warn!(%error, "removing a saved sign-in failed");
+                }
+            });
+        }
         *self.editing.borrow_mut() = Some(Saved { id, profile });
         self.refresh_list();
         self.nav.pop_to_tag(LIST_TAG);
     }
 
-    /// Asks, then deletes `saved` and its saved password, and returns to the list.
+    /// Asks, then deletes `saved` with its saved password and sign-in, and returns to the list.
     pub(super) fn confirm_delete(self: &Rc<Self>, saved: Saved) {
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
             let confirmed = confirm_destructive(
                 &this.window,
                 &format!("Delete {}?", saved.profile.name),
-                "The connection and its saved password are removed.",
+                "The connection and its saved password or sign-in are removed.",
                 "Cancel",
                 "Delete",
             )
@@ -866,8 +906,10 @@ impl ConnectWindow {
             this.refresh_list();
             this.nav.pop_to_tag(LIST_TAG);
             this.toast(&format!("Deleted {}", saved.profile.name));
-            if let Err(error) = secrets::forget(&saved.id).await {
-                tracing::warn!(%error, "removing a saved password failed");
+            for secret in [Secret::Password, Secret::EntraSignIn] {
+                if let Err(error) = secrets::forget(secret, &saved.id).await {
+                    tracing::warn!(%error, ?secret, "removing a saved secret failed");
+                }
             }
         });
     }

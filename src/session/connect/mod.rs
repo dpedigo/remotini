@@ -1,6 +1,7 @@
-//! The connection sequence: TCP, TLS, the certificate decision ([`trust`]), then CredSSP and the
-//! rest of the RDP handshake. [`config`] builds what the connector announces; [`errors`] turns
-//! failures into messages.
+//! The connection sequence: the Entra token if signing in with Microsoft Entra ID
+//! ([`super::entra`]), TCP, TLS, the certificate decision ([`trust`]), then CredSSP or the Entra
+//! assertion, and the rest of the RDP handshake. [`config`] builds what the connector announces;
+//! [`errors`] turns failures into messages.
 
 mod config;
 mod errors;
@@ -17,11 +18,13 @@ use ironrdp::connector::sspi::generator::NetworkRequest;
 use ironrdp::connector::{
     ClientConnector, ConnectionResult, ConnectorError, ConnectorResult, ServerName,
 };
+use ironrdp::core::WriteBuf;
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
 use ironrdp_tokio::{
-    NetworkClient, TokioFramed, connect_begin, connect_finalize, mark_as_upgraded,
+    FramedWrite as _, NetworkClient, TokioFramed, connect_begin, connect_finalize,
+    mark_as_upgraded, single_sequence_step,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -37,11 +40,12 @@ use super::devices::camera::Camera;
 use super::devices::links::Links;
 use super::devices::microphone::Microphone;
 use super::drives::{self, SharedFolder};
+use super::entra::{Entra, SignedIn};
 use super::graphics::pipeline;
 use super::graphics::stats::PipelineCounters;
 use super::layout::MonitorPlan;
 use super::reconnect::{Carryover, net_error};
-use super::{ConnectParams, SessionCommand, SessionEvent};
+use super::{Authentication, ConnectParams, SessionCommand, SessionEvent};
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(10);
 const PER_ADDRESS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -95,6 +99,8 @@ pub(super) enum Outcome {
     Aborted,
     /// The user declined the server certificate; nothing was sent beyond the TLS handshake.
     CertificateRejected,
+    /// The user cancelled the Microsoft Entra ID sign-in; nothing was sent.
+    SignInCancelled,
 }
 
 /// Connects, but gives up immediately (dropping the socket) if the UI asks to disconnect meanwhile.
@@ -114,6 +120,7 @@ pub(super) async fn connect(
         accepted_certificate,
         auto_reconnect_cookie,
         missing_folders,
+        entra,
     } = carry;
     let connecting = connect_inner(
         params,
@@ -121,6 +128,7 @@ pub(super) async fn connect(
         accepted_certificate,
         auto_reconnect_cookie.as_ref(),
         missing_folders,
+        entra,
         events,
     );
     tokio::pin!(connecting);
@@ -146,14 +154,37 @@ async fn connect_inner(
     accepted_certificate: &mut Option<String>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
     missing_folders: &mut Vec<String>,
+    entra: &mut Option<Entra>,
     events: &async_channel::Sender<SessionEvent>,
 ) -> anyhow::Result<Outcome> {
+    // The browser sign-in can take minutes, so it comes before the connection, not during it.
+    let entra = if params.authentication == Authentication::Entra {
+        let entra = match entra {
+            Some(entra) => entra,
+            None => entra.insert(Entra::new(params).await?),
+        };
+        match entra.sign_in(events).await? {
+            SignedIn::Yes => Some(&*entra),
+            SignedIn::Cancelled => return Ok(Outcome::SignInCancelled),
+        }
+    } else {
+        None
+    };
     // Checking the shared folders can take as long as a slow mount allows: meanwhile, not after.
-    let (tcp, folders) = tokio::join!(
-        connect_tcp(&params.host, params.port),
+    // Entra's nonce for the assertion doesn't depend on the connection either.
+    let entra_nonce = async {
+        match entra {
+            Some(entra) => entra.nonce().await.map(Some),
+            None => Ok(None),
+        }
+    };
+    // A failed connection or nonce ends the wait for the other at once.
+    let (connected, folders) = tokio::join!(
+        async { tokio::try_join!(connect_tcp(&params.host, params.port), entra_nonce) },
         drives::existing(&params.shared_folders),
     );
-    let tcp = tcp?;
+    let (tcp, entra_nonce) = connected?;
+    let entra = entra.zip(entra_nonce);
     tracing::info!(host = %params.host, port = params.port, "TCP connected");
     // Told once, and again only when it changes: not at every reconnect.
     if folders.missing != *missing_folders {
@@ -170,11 +201,25 @@ async fn connect_inner(
         channels,
         &folders.found,
         tcp,
-        accepted_certificate,
-        auto_reconnect_cookie,
+        Earlier {
+            accepted_certificate,
+            auto_reconnect_cookie,
+            entra,
+        },
         events,
     )
     .await
+}
+
+/// What this connection starts from: what earlier connections of the session left, and the Entra
+/// nonce fetched before connecting.
+struct Earlier<'a> {
+    /// See [`Carryover::accepted_certificate`]; a certificate accepted now is added.
+    accepted_certificate: &'a mut Option<String>,
+    auto_reconnect_cookie: Option<&'a ServerAutoReconnect>,
+    /// Signed in with Microsoft Entra ID, when that is how the session signs in, and a nonce
+    /// from Entra fetched for this connection.
+    entra: Option<(&'a Entra, String)>,
 }
 
 /// Bounds one stage of the handshake. The wait for the user's certificate decision is deliberately outside.
@@ -286,10 +331,14 @@ async fn handshake(
     channels: &Channels<'_>,
     shared_folders: &[SharedFolder],
     tcp: TcpStream,
-    accepted_certificate: &mut Option<String>,
-    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    earlier: Earlier<'_>,
     events: &async_channel::Sender<SessionEvent>,
 ) -> anyhow::Result<Outcome> {
+    let Earlier {
+        accepted_certificate,
+        auto_reconnect_cookie,
+        entra,
+    } = earlier;
     let host = params.host.as_str();
     let local_addr = tcp
         .local_addr()
@@ -322,6 +371,9 @@ async fn handshake(
         local_addr,
     )
     .with_static_channel(drdynvc);
+    if params.authentication == Authentication::Entra {
+        connector = connector.with_entra_auth();
+    }
     if let Some(cookie) = auto_reconnect_cookie {
         tracing::info!("resuming the session with its auto-reconnect cookie");
         connector = connector.with_auto_reconnect_cookie(cookie.clone());
@@ -366,8 +418,8 @@ async fn handshake(
 
     // --- Server certificate trust (TOFU), see `trust.rs`. ---
     // INVARIANT: the TLS handshake above accepted the certificate only to learn it. Nothing secret has
-    // been sent yet: CredSSP/NLA and Client Info happen in `connect_finalize` below, so credentials must
-    // never be sent before this block returns `Trusted`.
+    // been sent yet: the Entra assertion, CredSSP/NLA and Client Info happen below, so credentials
+    // must never be sent before this block returns `Trusted`.
     let prompted = match trust::confirm(
         host,
         params.port,
@@ -387,9 +439,23 @@ async fn handshake(
         .to_vec();
     let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
 
+    // The nonce ages while the user decides about the certificate: after a prompt, a fresh one.
+    let entra = match entra {
+        Some((entra, _)) if prompted => Some((entra, entra.nonce().await?)),
+        entra => entra,
+    };
+
+    let stage = if prompted {
+        Stage::SignInAfterPrompt
+    } else {
+        Stage::SignIn
+    };
     let stream: Stream = Box::new(tls);
     let mut framed = TokioFramed::new_with_leftover(stream, leftover);
     let finalize = async {
+        if let Some((entra, nonce)) = &entra {
+            prove_entra_sign_in(&mut framed, &mut connector, entra, nonce, params, stage).await?;
+        }
         let outcome = connect_finalize(
             upgraded,
             connector,
@@ -400,22 +466,12 @@ async fn handshake(
             None,
         )
         .await
-        .map_err(|e| describe_connector_error(&e, params, Stage::SignIn))?;
+        .map_err(|e| describe_connector_error(&e, params, stage))?;
         outcome
             .into_connected()
-            .map_err(|e| describe_connector_error(&e, params, Stage::SignIn))
+            .map_err(|e| describe_connector_error(&e, params, stage))
     };
-    let result = within_handshake_timeout(params, finalize)
-        .await
-        .map_err(|error| {
-            if prompted {
-                error.context(
-                    "The server may have closed the connection while waiting for the certificate decision",
-                )
-            } else {
-                error
-            }
-        })?;
+    let result = within_handshake_timeout(params, finalize).await?;
 
     tracing::info!(
         width = result.desktop_size.width,
@@ -435,6 +491,46 @@ async fn handshake(
         prevent_lock: params.prevent_lock,
         capture,
     })))
+}
+
+/// The RDS AAD exchange (MS-RDPBCGR 5.4.5.4.1): the server's nonce in, the signed assertion out
+/// (with `entra_nonce`, from [`Entra::nonce`]), the server's result in. Leaves the connector at the
+/// basic settings exchange.
+async fn prove_entra_sign_in(
+    framed: &mut TokioFramed<Stream>,
+    connector: &mut ClientConnector,
+    entra: &Entra,
+    entra_nonce: &str,
+    params: &ConnectParams,
+    stage: Stage,
+) -> anyhow::Result<()> {
+    let mut output = WriteBuf::new();
+    while connector.should_perform_entra_auth() {
+        let step = match connector.entra_server_nonce().map(str::to_owned) {
+            Some(server_nonce) => {
+                let assertion = entra.assertion(&server_nonce, entra_nonce)?;
+                let written = connector
+                    .submit_entra_assertion(&assertion, &mut output)
+                    .map_err(|e| describe_connector_error(&e, params, stage))?;
+                if written.size().is_some() {
+                    framed
+                        .write_all(output.filled())
+                        .await
+                        .context("Sending the Microsoft Entra ID sign-in")
+                } else {
+                    Ok(())
+                }
+            }
+            // Reads the server's nonce or result; writes nothing.
+            None => single_sequence_step(framed, connector, &mut output)
+                .await
+                .map_err(|e| describe_connector_error(&e, params, stage)),
+        };
+        zeroize::Zeroize::zeroize(output.filled_mut());
+        output.clear();
+        step?;
+    }
+    Ok(())
 }
 
 /// Network access for CredSSP (Kerberos KDC lookups). NTLM needs none, so any request is refused.

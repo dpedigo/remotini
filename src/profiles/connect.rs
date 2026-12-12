@@ -1,7 +1,9 @@
 //! Turning a profile into what the session engine connects with.
 
 use super::{Profile, SignIn};
-use crate::session::{ConnectParams, DEFAULT_RDP_PORT, MonitorSpec, Password};
+use crate::session::{
+    Authentication, ConnectParams, DEFAULT_RDP_PORT, MonitorSpec, Password, entra_computer_name,
+};
 
 /// The desktop the session windows ask for at connect time, in physical pixels.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,11 +21,13 @@ impl Profile {
     ///
     /// The host is parsed as [`parse_endpoint`] does, and `DOMAIN\user` is split into domain and
     /// user. With [`SignIn::LoginScreen`] no credentials are sent at all: user name, password
-    /// and domain are left empty, whatever the profile or `password` hold.
+    /// and domain are left empty, whatever the profile or `password` hold. With [`SignIn::Entra`]
+    /// the password is left empty.
     ///
     /// # Errors
     ///
-    /// The message to show when the host is missing or malformed.
+    /// The message to show when the host is missing or malformed, or is an IP address with
+    /// [`SignIn::Entra`].
     pub fn connect_params(
         &self,
         password: Password,
@@ -32,12 +36,25 @@ impl Profile {
         keyboard_layout: Option<String>,
     ) -> Result<ConnectParams, &'static str> {
         let (host, port) = parse_endpoint(&self.host)?;
-        let login_screen = self.sign_in == SignIn::LoginScreen;
-        let (domain, username, password) = if login_screen {
-            (None, String::new(), Password::default())
+        if self.sign_in == SignIn::Entra && entra_computer_name(&host).is_none() {
+            return Err(
+                "Microsoft Entra ID sign-in needs the computer's name as the host, not its IP address",
+            );
+        }
+        let (domain, username) = if self.sign_in.uses_username() {
+            split_domain(&self.username)
         } else {
-            let (domain, username) = split_domain(&self.username);
-            (domain, username, password)
+            (None, String::new())
+        };
+        let password = if self.sign_in.uses_password() {
+            password
+        } else {
+            Password::default()
+        };
+        let authentication = match self.sign_in {
+            SignIn::Password => Authentication::Password,
+            SignIn::LoginScreen => Authentication::LoginScreen,
+            SignIn::Entra => Authentication::Entra,
         };
         Ok(ConnectParams {
             host,
@@ -45,7 +62,9 @@ impl Profile {
             username,
             password,
             domain,
-            login_screen,
+            authentication,
+            entra_refresh_token: None,
+            keep_entra_sign_in: false,
             desktop_size: display.desktop_size,
             scale_factor: display.scale_factor,
             clipboard: self.clipboard,
@@ -164,7 +183,7 @@ mod tests {
         assert_eq!(params.domain.as_deref(), Some("CORP"));
         assert_eq!(params.username, "jdoe");
         assert_eq!(params.password.0, "secret");
-        assert!(!params.login_screen);
+        assert_eq!(params.authentication, Authentication::Password);
         assert_eq!(params.desktop_size, (2560, 800));
         assert_eq!(params.scale_factor, 125);
         assert_eq!(params.monitors, display().monitors);
@@ -182,11 +201,36 @@ mod tests {
         let params = profile
             .connect_params(Password("secret".into()), &display(), false, None)
             .unwrap();
-        assert!(params.login_screen);
+        assert_eq!(params.authentication, Authentication::LoginScreen);
         assert_eq!(params.username, "");
         assert_eq!(params.password, Password::default());
         assert_eq!(params.domain, None);
         assert!(!params.graphics_pipeline);
+    }
+
+    #[test]
+    fn entra_keeps_the_user_name_and_drops_the_password() {
+        let mut profile = profile();
+        profile.sign_in = SignIn::Entra;
+        profile.host = "pc-42.corp.example".into();
+        profile.username = "AzureAD\\jdoe@corp.example".into();
+        let params = profile
+            .connect_params(Password("secret".into()), &display(), true, None)
+            .unwrap();
+        assert_eq!(params.authentication, Authentication::Entra);
+        assert_eq!(params.username, "jdoe@corp.example");
+        assert_eq!(params.password, Password::default());
+    }
+
+    #[test]
+    fn entra_needs_a_computer_name() {
+        let mut profile = profile();
+        profile.sign_in = SignIn::Entra;
+        profile.host = "10.0.0.5".into();
+        let error = profile
+            .connect_params(Password::default(), &display(), true, None)
+            .unwrap_err();
+        assert!(error.contains("not its IP address"), "{error}");
     }
 
     #[test]
