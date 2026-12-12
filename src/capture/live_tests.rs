@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{CameraFormat, CameraSink, Capture, DeviceChoice, DeviceKind, PixelFormat};
+use super::{
+    Allowed, CameraFormat, CameraSink, Capture, Control, DeviceChoice, DeviceKind, PixelFormat,
+};
 
 fn capture() -> Capture {
     let _ = tracing_subscriber::fmt()
@@ -73,6 +75,34 @@ fn lists_camera_formats() {
     }
     assert!(formats.contains(&format(PixelFormat::Mjpeg, 1920, 1080, 30)));
     assert!(formats.iter().any(|f| f.pixel == PixelFormat::Yuy2));
+}
+
+#[test]
+#[ignore = "needs PipeWire and a V4L2 camera with a brightness control"]
+fn reads_and_changes_camera_controls() {
+    let capture = capture();
+    let id = webcam(&capture);
+    let controls = capture.camera_controls(&id).expect("controls");
+    for (control, info) in &controls {
+        println!("{control:?}: {info:?}");
+    }
+    let brightness = controls[&Control::Brightness].clone();
+    let Allowed::Range { min, max, .. } = brightness.allowed else {
+        panic!("brightness is a range");
+    };
+    let changed = if brightness.value == max { min } else { max };
+    capture
+        .set_camera_controls(&id, vec![(Control::Brightness, changed)])
+        .expect("set");
+    let read = capture.camera_controls(&id).expect("controls")[&Control::Brightness].value;
+    capture
+        .set_camera_controls(&id, vec![(Control::Brightness, brightness.value)])
+        .expect("restore");
+    assert_eq!(read, changed);
+    assert_eq!(
+        capture.camera_controls(&id).expect("controls")[&Control::Brightness].value,
+        brightness.value
+    );
 }
 
 fn run_camera(format: CameraFormat) -> (usize, Vec<u8>, usize) {

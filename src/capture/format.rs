@@ -184,10 +184,15 @@ fn pixel_from_raw_id(id: Id) -> Option<PixelFormat> {
 }
 
 fn property(object: &Object, key: FormatProperties) -> Option<&Value> {
+    property_raw(object, key.as_raw())
+}
+
+/// The value of property `key` of `object`.
+pub(super) fn property_raw(object: &Object, key: u32) -> Option<&Value> {
     object
         .properties
         .iter()
-        .find(|property| property.key == key.as_raw())
+        .find(|property| property.key == key)
         .map(|property| &property.value)
 }
 
@@ -248,11 +253,16 @@ pub(super) fn formats_from_value(value: &Value) -> Vec<CameraFormat> {
 
 /// [`formats_from_value`] for a pod's bytes.
 pub(super) fn formats_from_pod(bytes: &[u8]) -> Vec<CameraFormat> {
+    decode_pod(bytes).map_or_else(Vec::new, |value| formats_from_value(&value))
+}
+
+/// A pod's bytes as a value; `None` (logged) if they can't be read.
+pub(super) fn decode_pod(bytes: &[u8]) -> Option<Value> {
     match PodDeserializer::deserialize_any_from(bytes) {
-        Ok((_, value)) => formats_from_value(&value),
+        Ok((_, value)) => Some(value),
         Err(error) => {
-            tracing::debug!(?error, "unreadable camera format pod");
-            Vec::new()
+            tracing::debug!(?error, "unreadable pod");
+            None
         }
     }
 }
@@ -266,10 +276,10 @@ pub(super) fn dedupe(formats: Vec<CameraFormat>) -> Vec<CameraFormat> {
         .collect()
 }
 
-fn serialize(object: Object) -> anyhow::Result<Vec<u8>> {
+pub(super) fn serialize(object: Object) -> anyhow::Result<Vec<u8>> {
     PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(object))
         .map(|(cursor, _)| cursor.into_inner())
-        .map_err(|error| anyhow!("building a format pod: {error:?}"))
+        .map_err(|error| anyhow!("building a pod: {error:?}"))
 }
 
 fn id_property(key: FormatProperties, id: u32) -> Property {

@@ -9,8 +9,16 @@
 //! from it and the camera is on; while Windows streams and the camera is off, remote apps get black
 //! frames.
 //!
+//! Windows can read the camera's settings (brightness, focus, ...) through MS-RDPECAM version 2
+//! properties ([`properties`]), and change them while the camera is on. They are read with the
+//! formats, again whenever the camera opens and after each change, and Windows is answered from
+//! that copy, so its questions never wait for the device. Changes go to the local camera and stay,
+//! as with Windows' own client.
+//!
 //! [`Camera`] outlives reconnects; [`CameraLink`] belongs to one connection and does the work on its
 //! active stage.
+
+mod properties;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -22,19 +30,25 @@ use std::time::{Duration, Instant};
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::session::ActiveStage;
 use ironrdp::svc::SvcMessage;
-use ironrdp_rdpecam::pdu::{DeviceDescriptor, MediaFormat, MediaType, StartStreamInfo};
+use ironrdp_rdpecam::pdu::{
+    DeviceDescriptor, MediaFormat, MediaType, PropertyDescription, PropertyId, PropertySet,
+    PropertyValue, StartStreamInfo,
+};
 use ironrdp_rdpecam::{
     CameraBackend, CameraRedirectionSession, ENUMERATION_CHANNEL_NAME, EnumerationClient,
     ErrorCode, RedirectedDevice, SampleSink, SampleUplink, StreamDescription,
 };
 use tokio::sync::Notify;
 
+use self::properties::Properties;
 use super::uplink::Uplink;
 use super::{
     ActivityReporter, CaptureWish, Offloaded, Paced, Valve, ValveHandle, Worker, find_device,
     is_present, reopen_at, shared_capture, stopped_message,
 };
-use crate::capture::{CameraFormat, CameraSink, CaptureStream, Device, DeviceChoice, PixelFormat};
+use crate::capture::{
+    CameraFormat, CameraSink, Capture, CaptureStream, Device, DeviceChoice, PixelFormat,
+};
 use crate::session::{DeviceKind, SessionEvent};
 
 /// The only stream a camera has.
@@ -70,6 +84,8 @@ struct Inner {
     formats: Mutex<HashMap<String, Arc<Vec<Offered>>>>,
     /// Cameras whose formats are being read or could not be read, by device id.
     fetches: Mutex<HashMap<String, Fetch>>,
+    /// The settings of each camera as last read or changed, by device id.
+    properties: Mutex<HashMap<String, Properties>>,
     /// Woken when the session loop should look at the camera again: a read of formats ended,
     /// Windows stopped a stream (a new default camera may take over), or a stopped stream is to be
     /// opened again. Shared with the microphone.
@@ -79,6 +95,9 @@ struct Inner {
     /// Opens and closes local cameras and reads their formats, which can take seconds and must not
     /// hold up the session loop.
     worker: Worker,
+    /// Reads cameras' settings again after Windows changes them, apart from `worker` so the reads
+    /// don't hold up opening and closing.
+    settings: Worker,
 }
 
 /// What the camera on now is doing.
@@ -106,9 +125,11 @@ impl Camera {
                 next_generation: AtomicU64::new(1),
                 formats: Mutex::new(HashMap::new()),
                 fetches: Mutex::new(HashMap::new()),
+                properties: Mutex::new(HashMap::new()),
                 recheck,
                 black: Mutex::new(HashMap::new()),
                 worker: Worker::new("camera-control"),
+                settings: Worker::new("camera-settings"),
             }),
         }
     }
@@ -192,6 +213,11 @@ impl Camera {
                 let (camera, device) = (self.clone(), device.clone());
                 self.inner.worker.run(move || {
                     let outcome = read_formats(&device);
+                    // Before the camera is offered: Windows asks for the settings once, right after
+                    // it activates the camera.
+                    if outcome.is_ok() {
+                        camera.read_properties(&device);
+                    }
                     let mut fetches = camera.inner.fetches.locked();
                     match outcome {
                         Ok(offered) => {
@@ -214,6 +240,80 @@ impl Camera {
                 FormatsState::Reading
             }
         }
+    }
+}
+
+impl Camera {
+    /// Looks at the settings of camera `device_id`; none if they were never read.
+    fn properties<R>(&self, device_id: &str, look: impl FnOnce(&Properties) -> R) -> R {
+        look(
+            self.inner
+                .properties
+                .locked()
+                .get(device_id)
+                .unwrap_or(&Properties::default()),
+        )
+    }
+
+    fn properties_mut<R>(&self, device_id: &str, change: impl FnOnce(&mut Properties) -> R) -> R {
+        change(
+            self.inner
+                .properties
+                .locked()
+                .entry(device_id.to_owned())
+                .or_default(),
+        )
+    }
+
+    /// Reads the settings of `device` again on the settings worker. A read queued before a change
+    /// is skipped: the one queued for the change does the job.
+    fn refresh_properties(&self, device: &Device) {
+        let queued = self.properties(&device.id, Properties::changes);
+        let (camera, device) = (self.clone(), device.clone());
+        self.inner.settings.run(move || {
+            if camera.properties(&device.id, Properties::changes) == queued {
+                camera.read_properties(&device);
+            }
+        });
+    }
+
+    /// Reads the settings of `device`. Blocks for up to seconds: only on a worker. A camera whose
+    /// settings can't be read keeps those it had.
+    fn read_properties(&self, device: &Device) {
+        // Changes made so far were sent to PipeWire before this read; later ones may not show in it.
+        let changes = self.properties(&device.id, Properties::changes);
+        let read = capture().and_then(|capture| capture.camera_controls(&device.id));
+        match read {
+            Ok(controls) => {
+                self.properties_mut(&device.id, |properties| {
+                    properties.update(controls, changes);
+                });
+            }
+            Err(error) => {
+                tracing::debug!(device = %device.id, error = %format!("{error:#}"), "could not read the camera settings");
+            }
+        }
+    }
+
+    /// Changes a setting of `device` as Windows asked, then reads back what the camera took.
+    fn change_property(
+        &self,
+        device: &Device,
+        set: PropertySet,
+        id: PropertyId,
+        value: PropertyValue,
+    ) -> Result<(), ErrorCode> {
+        let changes =
+            self.properties(&device.id, |properties| properties.change(set, id, value))?;
+        tracing::debug!(device = %device.name, ?set, ?id, ?value, ?changes, "Windows changed a camera setting");
+        capture().and_then(|capture| capture.set_camera_controls(&device.id, changes.clone()))
+            .map_err(|error| {
+                tracing::warn!(device = %device.id, error = %format!("{error:#}"), "could not change a camera setting");
+                ErrorCode::NotInitialized
+            })?;
+        self.properties_mut(&device.id, |properties| properties.record(&changes));
+        self.refresh_properties(device);
+        Ok(())
     }
 }
 
@@ -265,6 +365,11 @@ enum FormatsState {
         message: String,
         retry_at: Instant,
     },
+}
+
+/// The app's PipeWire connection, as an error that chains with the capture calls'.
+fn capture() -> anyhow::Result<Capture> {
+    shared_capture().map_err(anyhow::Error::msg)
 }
 
 /// Reads and prepares the media types of `device`. Blocks for up to seconds: only on the worker.
@@ -735,6 +840,11 @@ impl Gate {
         self.settle(&mut state);
     }
 
+    /// Whether the user has the camera on.
+    fn is_on(&self) -> bool {
+        self.state.locked().on
+    }
+
     /// Windows started a stream: the camera or black frames answer its requests.
     fn start(self: &Arc<Self>, sink: SampleSink, format: CameraFormat) {
         let mut state = self.state.locked();
@@ -844,28 +954,27 @@ impl Gate {
             }
         });
         // Looked up now: PipeWire's thread may have been restarted since the camera was added.
-        let opened = shared_capture()
-            .map_err(anyhow::Error::msg)
-            .and_then(|capture| {
-                capture.open_camera(
-                    &self.device.id,
-                    format,
-                    CameraSink {
-                        // A frame nobody asked for is dropped: the server paces the camera.
-                        wanted: Box::new(move || {
-                            valve.is_open() && requests.pending_requests(STREAM_INDEX) > 0
-                        }),
-                        deliver: Box::new(move |frame| {
-                            if delivering.is_open() {
-                                let _ = sink.send_sample(STREAM_INDEX, frame);
-                            }
-                        }),
-                    },
-                    ended,
-                )
-            });
+        let opened = capture().and_then(|capture| {
+            capture.open_camera(
+                &self.device.id,
+                format,
+                CameraSink {
+                    // A frame nobody asked for is dropped: the server paces the camera.
+                    wanted: Box::new(move || {
+                        valve.is_open() && requests.pending_requests(STREAM_INDEX) > 0
+                    }),
+                    deliver: Box::new(move |frame| {
+                        if delivering.is_open() {
+                            let _ = sink.send_sample(STREAM_INDEX, frame);
+                        }
+                    }),
+                },
+                ended,
+            )
+        });
         // A stream nobody wants any more is closed here, after the lock is gone.
         let mut unwanted = None;
+        let mut opened_now = false;
         {
             let mut state = self.state.locked();
             let current = state
@@ -875,6 +984,7 @@ impl Gate {
             match (current, opened) {
                 (Some(streaming), Ok(stream)) => {
                     tracing::info!(device = %self.device.name, ?format, "camera opened");
+                    opened_now = true;
                     streaming.opening = None;
                     streaming.local = Some(Local {
                         attempt,
@@ -896,6 +1006,10 @@ impl Gate {
             }
         }
         drop(unwanted);
+        if opened_now {
+            // Settings changed on this computer meanwhile show from now on.
+            self.camera.refresh_properties(&self.device);
+        }
     }
 
     /// The local camera of open number `attempt` stopped by itself (called on the PipeWire
@@ -1080,6 +1194,44 @@ impl CameraBackend for Backend {
         self.current = Some(stream.media_type);
         tracing::info!(device = %self.gate.device.name, ?format, "Windows started the camera");
         Ok(())
+    }
+
+    fn properties(&mut self) -> Result<Vec<PropertyDescription>, ErrorCode> {
+        let device = &self.gate.device;
+        let descriptions = self
+            .gate
+            .camera
+            .properties(&device.id, Properties::descriptions);
+        tracing::debug!(device = %device.name, count = descriptions.len(), "Windows asked for the camera settings");
+        Ok(descriptions)
+    }
+
+    fn property_value(
+        &mut self,
+        property_set: PropertySet,
+        property_id: PropertyId,
+    ) -> Result<PropertyValue, ErrorCode> {
+        self.gate
+            .camera
+            .properties(&self.gate.device.id, |properties| {
+                properties.value(property_set, property_id)
+            })
+    }
+
+    fn set_property_value(
+        &mut self,
+        property_set: PropertySet,
+        property_id: PropertyId,
+        value: PropertyValue,
+    ) -> Result<(), ErrorCode> {
+        // A camera that is off is not Windows' to adjust.
+        if !self.gate.is_on() {
+            tracing::debug!(device = %self.gate.device.name, "camera is off; Windows may not change its settings");
+            return Err(ErrorCode::OperationNotSupported);
+        }
+        self.gate
+            .camera
+            .change_property(&self.gate.device, property_set, property_id, value)
     }
 
     fn stop_streams(&mut self) -> Result<(), ErrorCode> {

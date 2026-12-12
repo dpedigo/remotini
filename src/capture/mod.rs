@@ -16,10 +16,13 @@ use crate::sync::LockExt;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+mod controls;
 mod format;
 #[cfg(test)]
 mod live_tests;
 mod thread;
+
+pub use controls::{Allowed, Control, ControlInfo, Controls};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceKind {

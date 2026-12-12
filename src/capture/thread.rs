@@ -1,11 +1,12 @@
-//! The PipeWire thread: registry tracking, format enumeration and streams.
+//! The PipeWire thread: registry tracking, format and control enumeration, control changes and
+//! streams.
 //!
 //! pipewire-rs objects are not `Send`, so everything here lives on one thread running the
 //! PipeWire main loop. Other threads reach it through a [`pipewire::channel`] carrying
 //! [`Command`]s and get answers on `std::sync::mpsc` channels.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use pipewire::stream::{StreamFlags, StreamRc, StreamState};
 use pipewire::types::ObjectType;
 use smallvec::SmallVec;
 
+use super::controls::{self, Control, Controls, ControlsReader};
 use super::format::{self, Plane};
 use super::{
     CameraFormat, CameraSink, Capture, CaptureInner, Device, DeviceKind, DeviceList, EndSink,
@@ -41,7 +43,7 @@ use super::{
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a close waits for the loop to confirm.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long format enumeration may take.
+/// How long format or control enumeration may take.
 const FORMATS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Reports whether a stream opened.
@@ -72,6 +74,14 @@ pub(super) enum Command {
     CameraFormats {
         device_id: String,
         reply: mpsc::Sender<Result<Vec<CameraFormat>, String>>,
+    },
+    CameraControls {
+        device_id: String,
+        reply: mpsc::Sender<Result<Controls, String>>,
+    },
+    SetCameraControls {
+        device_id: String,
+        changes: Vec<(Control, i32)>,
     },
     Close {
         id: u64,
@@ -141,13 +151,13 @@ struct Startup {
     readiness: Arc<Readiness>,
 }
 
-/// An `EnumFormat` enumeration waiting for its barrier.
-struct PendingFormats {
+/// A request to a camera node waiting for its barrier: an enumeration, which then answers, or a
+/// change, whose node is kept until PipeWire has taken it.
+struct Pending {
     seq: AsyncSeq,
-    formats: Rc<RefCell<Vec<CameraFormat>>>,
-    reply: mpsc::Sender<Result<Vec<CameraFormat>, String>>,
+    finish: Box<dyn FnOnce()>,
     _node: Node,
-    _listener: NodeListener,
+    _listener: Option<NodeListener>,
 }
 
 /// A running stream. The listener goes first when it is dropped.
@@ -190,7 +200,7 @@ struct State {
     default_camera: Option<String>,
     metadata: Option<(u32, Metadata, MetadataListener)>,
     streams: HashMap<u64, ActiveStream>,
-    pending: Vec<PendingFormats>,
+    pending: Vec<Pending>,
     startup: Option<Startup>,
 }
 
@@ -351,9 +361,8 @@ fn on_done(state: &StateRef, seq: AsyncSeq) {
     }
     if let Some(index) = borrowed.pending.iter().position(|p| p.seq == seq) {
         let pending = borrowed.pending.swap_remove(index);
-        let formats = format::dedupe(pending.formats.borrow().clone());
-        tracing::debug!(count = formats.len(), "camera formats listed");
-        let _ = pending.reply.send(Ok(formats));
+        drop(borrowed);
+        (pending.finish)();
     }
 }
 
@@ -481,6 +490,16 @@ fn handle(state: &StateRef, command: Command) {
         Command::CameraFormats { device_id, reply } => {
             if let Err(error) = enumerate_formats(state, &device_id, &reply) {
                 let _ = reply.send(Err(format!("{error:#}")));
+            }
+        }
+        Command::CameraControls { device_id, reply } => {
+            if let Err(error) = enumerate_controls(state, &device_id, &reply) {
+                let _ = reply.send(Err(format!("{error:#}")));
+            }
+        }
+        Command::SetCameraControls { device_id, changes } => {
+            if let Err(error) = set_controls(state, &device_id, &changes) {
+                tracing::warn!(device = %device_id, error = %format!("{error:#}"), "could not change the camera controls");
             }
         }
         Command::Close { id, done } => {
@@ -782,22 +801,46 @@ fn open_camera(
     Ok(())
 }
 
+/// Binds camera `device_id`'s node.
+fn bind_camera(state: &State, device_id: &str) -> anyhow::Result<Node> {
+    let entry = state
+        .nodes
+        .values()
+        .find(|entry| entry.kind == DeviceKind::Camera && entry.device.id == device_id)
+        .with_context(|| format!("no camera named {device_id}"))?;
+    state
+        .registry
+        .bind(&entry.global)
+        .map_err(|error| anyhow!("binding the camera node: {error}"))
+}
+
+/// Calls `finish` once PipeWire has handled everything asked of `node` so far.
+fn after_barrier(
+    state: &mut State,
+    node: Node,
+    listener: Option<NodeListener>,
+    finish: Box<dyn FnOnce()>,
+) -> anyhow::Result<()> {
+    let seq = state
+        .core
+        .sync(0)
+        .map_err(|error| anyhow!("syncing with PipeWire: {error}"))?;
+    state.pending.push(Pending {
+        seq,
+        finish,
+        _node: node,
+        _listener: listener,
+    });
+    Ok(())
+}
+
 fn enumerate_formats(
     state: &StateRef,
     device_id: &str,
     reply: &mpsc::Sender<Result<Vec<CameraFormat>, String>>,
 ) -> anyhow::Result<()> {
     let mut borrowed = state.borrow_mut();
-    let entry = borrowed
-        .nodes
-        .values()
-        .find(|entry| entry.kind == DeviceKind::Camera && entry.device.id == device_id)
-        .with_context(|| format!("no camera named {device_id}"))?;
-    let node: Node = borrowed
-        .registry
-        .bind(&entry.global)
-        .map_err(|error| anyhow!("binding the camera node: {error}"))?;
-
+    let node = bind_camera(&borrowed, device_id)?;
     let formats = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&formats);
     let listener = node
@@ -812,18 +855,71 @@ fn enumerate_formats(
         })
         .register();
     node.enum_params(0, Some(ParamType::EnumFormat), 0, u32::MAX);
-    let seq = borrowed
-        .core
-        .sync(0)
-        .map_err(|error| anyhow!("syncing with PipeWire: {error}"))?;
-    borrowed.pending.push(PendingFormats {
-        seq,
-        formats,
-        reply: reply.clone(),
-        _node: node,
-        _listener: listener,
+    let reply = reply.clone();
+    let finish = Box::new(move || {
+        let formats = format::dedupe(formats.take());
+        tracing::debug!(count = formats.len(), "camera formats listed");
+        let _ = reply.send(Ok(formats));
     });
-    Ok(())
+    after_barrier(&mut borrowed, node, Some(listener), finish)
+}
+
+/// Reads the controls of camera `device_id`. Only V4L2 cameras have any: other sources key and
+/// scale their properties differently.
+fn enumerate_controls(
+    state: &StateRef,
+    device_id: &str,
+    reply: &mpsc::Sender<Result<Controls, String>>,
+) -> anyhow::Result<()> {
+    let mut borrowed = state.borrow_mut();
+    let node = bind_camera(&borrowed, device_id)?;
+    let reader = Rc::new(RefCell::new(ControlsReader::default()));
+    let v4l2 = Rc::new(Cell::new(false));
+    let listener = {
+        let reader = Rc::clone(&reader);
+        let v4l2 = Rc::clone(&v4l2);
+        node.add_listener_local()
+            .info(move |info| {
+                if let Some(props) = info.props() {
+                    v4l2.set(props.get("device.api") == Some("v4l2"));
+                }
+            })
+            .param(move |_seq, id, _index, _next, param| {
+                if let Some(param) = param {
+                    reader.borrow_mut().add(id, param.as_bytes());
+                }
+            })
+            .register()
+    };
+    node.enum_params(0, Some(ParamType::PropInfo), 0, u32::MAX);
+    node.enum_params(0, Some(ParamType::Props), 0, u32::MAX);
+    let reply = reply.clone();
+    let finish = Box::new(move || {
+        let controls = if v4l2.get() {
+            reader.take().finish()
+        } else {
+            Controls::new()
+        };
+        tracing::debug!(count = controls.len(), "camera controls listed");
+        let _ = reply.send(Ok(controls));
+    });
+    after_barrier(&mut borrowed, node, Some(listener), finish)
+}
+
+/// Asks camera `device_id` to apply `changes`, in order. PipeWire doesn't say whether the camera
+/// took them; reading the controls again does.
+fn set_controls(
+    state: &StateRef,
+    device_id: &str,
+    changes: &[(Control, i32)],
+) -> anyhow::Result<()> {
+    let bytes = controls::set_controls_pod(changes)?;
+    let pod = Pod::from_bytes(&bytes).context("building the control pod")?;
+    let mut borrowed = state.borrow_mut();
+    let node = bind_camera(&borrowed, device_id)?;
+    node.set_param(ParamType::Props, 0, pod);
+    tracing::debug!(device = %device_id, ?changes, "camera controls changed");
+    after_barrier(&mut borrowed, node, None, Box::new(|| {}))
 }
 
 // Methods the public handle uses to talk to the thread.
@@ -907,16 +1003,55 @@ impl Capture {
     ///
     /// No such camera, or it didn't answer in time.
     pub fn camera_formats(&self, device_id: &str) -> anyhow::Result<Vec<CameraFormat>> {
-        self.await_ready()?;
-        let (reply, answer) = mpsc::channel();
-        self.send(Command::CameraFormats {
+        self.ask_camera("formats", |reply| Command::CameraFormats {
             device_id: device_id.to_owned(),
             reply,
-        })?;
+        })
+    }
+
+    /// The controls of camera `device_id` and their values now; none for a camera that isn't a V4L2
+    /// device. Blocks for at most about 7 s, 5 of them only while PipeWire is starting.
+    ///
+    /// # Errors
+    ///
+    /// No such camera, or it didn't answer in time.
+    pub fn camera_controls(&self, device_id: &str) -> anyhow::Result<Controls> {
+        self.ask_camera("controls", |reply| Command::CameraControls {
+            device_id: device_id.to_owned(),
+            reply,
+        })
+    }
+
+    /// Sends the command `ask` builds and waits for the camera's answer, its `what`.
+    fn ask_camera<T>(
+        &self,
+        what: &str,
+        ask: impl FnOnce(mpsc::Sender<Result<T, String>>) -> Command,
+    ) -> anyhow::Result<T> {
+        self.await_ready()?;
+        let (reply, answer) = mpsc::channel();
+        self.send(ask(reply))?;
         match answer.recv_timeout(FORMATS_TIMEOUT) {
             Ok(result) => result.map_err(|message| anyhow!(message)),
-            Err(_) => Err(anyhow!("the camera did not list its formats in time")),
+            Err(_) => Err(anyhow!("the camera did not list its {what} in time")),
         }
+    }
+
+    /// Asks camera `device_id` to apply `changes`, in order, without waiting. Whether the camera
+    /// took them shows in [`Self::camera_controls`] afterwards.
+    ///
+    /// # Errors
+    ///
+    /// The PipeWire thread has ended.
+    pub fn set_camera_controls(
+        &self,
+        device_id: &str,
+        changes: Vec<(Control, i32)>,
+    ) -> anyhow::Result<()> {
+        self.send(Command::SetCameraControls {
+            device_id: device_id.to_owned(),
+            changes,
+        })
     }
 
     /// Closes stream `id` and waits briefly until the loop has done it.
