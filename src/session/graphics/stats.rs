@@ -3,6 +3,9 @@
 //! The session thread logs a `graphics traffic` line ([`GraphicsStats`]) and the UI a `frame
 //! presentation` line, every [`Reporter`] interval while frames flow and once when they stop. The
 //! interval is 60 s; `REMOTINI_STATS_INTERVAL` (seconds) overrides it, e.g. `5` while benchmarking.
+//! The line's `pipeline` part counts graphics-pipeline commands by codec: Progressive PDUs with
+//! their decoded tile updates in parentheses, uncompressed bitmaps separately, and the other codecs
+//! by the updates they decode into. Zero counts are left out.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,9 +171,12 @@ pub(in crate::session) struct PipelineCounters {
     /// ClearCodec, the lossless codec for text and UI.
     pub(in crate::session) clear: AtomicU64,
     pub(in crate::session) planar: AtomicU64,
-    /// RemoteFX progressive tiles (WireToSurface2).
+    /// RemoteFX Progressive PDUs (WireToSurface2).
     pub(in crate::session) progressive: AtomicU64,
+    /// Decoded tile updates emitted by those Progressive PDUs.
+    pub(in crate::session) progressive_tiles: AtomicU64,
     pub(in crate::session) remotefx: AtomicU64,
+    /// Real uncompressed WireToSurface1 bitmaps, not Progressive tiles.
     pub(in crate::session) uncompressed: AtomicU64,
     pub(in crate::session) alpha: AtomicU64,
     pub(in crate::session) solid_fill: AtomicU64,
@@ -184,29 +190,55 @@ impl PipelineCounters {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The counts since the last call, as `name count` pairs, zeros left out.
+    /// The counts since the last call, as `name count` pairs, zeros left out. Progressive PDUs
+    /// carry their tile count in parentheses.
     fn take(&self) -> String {
-        let counters = [
-            ("frames", &self.frames),
-            ("avc420", &self.avc420),
-            ("avc444", &self.avc444),
-            ("clear", &self.clear),
-            ("planar", &self.planar),
-            ("progressive", &self.progressive),
-            ("remotefx", &self.remotefx),
-            ("uncompressed", &self.uncompressed),
-            ("alpha", &self.alpha),
-            ("fill", &self.solid_fill),
-            ("copy", &self.surface_copy),
-            ("cache", &self.cache_to_surface),
-        ];
-        let parts: Vec<String> = counters
-            .iter()
-            .filter_map(|(name, counter)| {
-                let count = counter.swap(0, Ordering::Relaxed);
-                (count > 0).then(|| format!("{name} {count}"))
-            })
-            .collect();
+        fn push(parts: &mut Vec<String>, name: &str, count: u64) {
+            if count > 0 {
+                parts.push(format!("{name} {count}"));
+            }
+        }
+        let mut parts = Vec::new();
+        push(&mut parts, "frames", self.frames.swap(0, Ordering::Relaxed));
+        push(&mut parts, "avc420", self.avc420.swap(0, Ordering::Relaxed));
+        push(&mut parts, "avc444", self.avc444.swap(0, Ordering::Relaxed));
+        push(&mut parts, "clear", self.clear.swap(0, Ordering::Relaxed));
+        push(&mut parts, "planar", self.planar.swap(0, Ordering::Relaxed));
+        let progressive = self.progressive.swap(0, Ordering::Relaxed);
+        let tiles = self.progressive_tiles.swap(0, Ordering::Relaxed);
+        if progressive > 0 || tiles > 0 {
+            let mut part = format!("progressive {progressive}");
+            if tiles > 0 {
+                part.push_str(&format!(" ({tiles} tiles)"));
+            }
+            parts.push(part);
+        }
+        push(
+            &mut parts,
+            "remotefx",
+            self.remotefx.swap(0, Ordering::Relaxed),
+        );
+        push(
+            &mut parts,
+            "uncompressed",
+            self.uncompressed.swap(0, Ordering::Relaxed),
+        );
+        push(&mut parts, "alpha", self.alpha.swap(0, Ordering::Relaxed));
+        push(
+            &mut parts,
+            "fill",
+            self.solid_fill.swap(0, Ordering::Relaxed),
+        );
+        push(
+            &mut parts,
+            "copy",
+            self.surface_copy.swap(0, Ordering::Relaxed),
+        );
+        push(
+            &mut parts,
+            "cache",
+            self.cache_to_surface.swap(0, Ordering::Relaxed),
+        );
         if parts.is_empty() {
             "none".to_owned()
         } else {
@@ -403,5 +435,17 @@ mod tests {
         let mut counts = UpdateCounts::default();
         counts.add_fastpath(&payload);
         assert_eq!((counts.surface, counts.pointer, counts.bitmap), (1, 1, 0));
+    }
+
+    #[test]
+    fn pipeline_line_shows_progressive_tiles_and_omits_zeros() {
+        let counters = PipelineCounters::default();
+        assert_eq!(counters.take(), "none");
+        PipelineCounters::add(&counters.progressive);
+        PipelineCounters::add(&counters.progressive_tiles);
+        PipelineCounters::add(&counters.progressive_tiles);
+        PipelineCounters::add(&counters.uncompressed);
+        assert_eq!(counters.take(), "progressive 1 (2 tiles) uncompressed 1");
+        assert_eq!(counters.take(), "none");
     }
 }

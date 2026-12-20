@@ -53,7 +53,7 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 | Certificate trust | `session/connect/trust.rs`, `ui/remote/dialogs.rs` |
 | Microsoft Entra ID sign-in | `session/entra.rs` (token, assertion), `session/entra/redirect.rs` (handler registration, the browser's hand-over; `--entra-redirect` in `cli.rs`), the exchange in `session/connect/mod.rs`, the dialog in `ui/remote/dialogs.rs`, the kept sign-in in `ui/connect/signin.rs` |
 | Reconnect policy, error classification | `session/reconnect.rs` |
-| Graphics pipeline client and failures | `session/graphics/pipeline.rs`, `session/graphics/fallback.rs`; tile reuse across reconnects in `session/graphics/tile_cache.rs` |
+| Graphics pipeline client and failures | `session/graphics/pipeline.rs`, `session/graphics/fallback.rs`; tile reuse across reconnects in `session/graphics/tile_cache.rs`; Progressive tiles on several threads in `session/graphics/tile_threads.rs` |
 | Frame buffers (heap, udmabuf, GBM) | `session/graphics/frame_memory.rs`; texture building in `ui/remote/texture.rs` |
 | Resize and monitor layout | `session/resize.rs`, `session/layout.rs`; which windows go on which monitors in `ui/remote/plan.rs`, `geometry.rs` |
 | Clipboard | `session/clipboard/`: `mod.rs` (bridge, watcher, queue, session-side handling, echo suppression), `backend.rs` (per-connection CLIPRDR backend, offers and locks, remote file lists), `files.rs` (local files: `text/uri-list`, file list, reads), `remote.rs` (remote files: tree, chunk cache), `remote_fs.rs` (FUSE mount) |

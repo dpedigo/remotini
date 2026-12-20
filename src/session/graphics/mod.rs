@@ -9,3 +9,4 @@ mod h264;
 pub(super) mod pipeline;
 pub(super) mod stats;
 mod tile_cache;
+mod tile_threads;
