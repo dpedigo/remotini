@@ -223,6 +223,8 @@ pub(in crate::session) struct GraphicsStats {
     counters: GraphicsCounters,
     /// Set when the graphics pipeline is offered.
     pipeline: Option<Arc<PipelineCounters>>,
+    /// Whether dynamic channel traffic currently goes over the UDP tunnel.
+    udp: bool,
 }
 
 /// The counters of [`GraphicsStats`], kept apart so resetting them never runs its `Drop`.
@@ -256,7 +258,12 @@ impl GraphicsStats {
             reporter: Reporter::new(),
             counters: GraphicsCounters::default(),
             pipeline,
+            udp: false,
         }
+    }
+
+    pub(in crate::session) fn set_udp(&mut self, udp: bool) {
+        self.udp = udp;
     }
 
     /// An X224 PDU, which carries the virtual channels; counted only while graphics flow, so audio
@@ -330,6 +337,7 @@ impl GraphicsStats {
             decode = %c.decode,
             channels = %c.channels,
             pipeline = %self.pipeline.as_ref().map_or_else(|| "off".to_owned(), |p| p.take()),
+            transport = if self.udp { "udp" } else { "tcp" },
             publish = %c.publish,
             rects = c.rects,
             mpx_per_s = format_args!("{:.1}", c.pixels as f64 / 1e6 / seconds),

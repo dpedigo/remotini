@@ -64,6 +64,7 @@ impl Profile {
             scale_factor: display.scale_factor,
             clipboard: self.clipboard,
             audio: self.audio,
+            udp: self.udp,
             microphone: self.microphone.then(|| self.microphone_device.clone()),
             camera: self.camera.then(|| self.camera_device.clone()),
             monitors: display.monitors.clone(),
@@ -188,7 +189,18 @@ mod tests {
         assert_eq!(params.visual_effects, profile().visual_effects);
         assert_eq!(params.reconnect, profile().reconnect);
         assert!(params.graphics_pipeline);
+        assert!(params.udp);
         assert_eq!(params.keyboard_layout.as_deref(), Some("German"));
+        let no_udp = Profile {
+            udp: false,
+            ..profile()
+        };
+        assert!(
+            !no_udp
+                .connect_params(Password("secret".into()), &display(), true, None)
+                .unwrap()
+                .udp
+        );
     }
 
     #[test]

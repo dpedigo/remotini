@@ -96,6 +96,43 @@ pub(super) fn judge(pin: Option<&PinnedCertificate>, sha256: &str) -> Verdict {
     }
 }
 
+/// Whether a certificate presented by the UDP transport has the fingerprint already accepted for
+/// this connection.
+pub(super) fn same_certificate(expected_sha256: &str, presented_der: &[u8]) -> bool {
+    fingerprint(presented_der) == expected_sha256
+}
+
+/// A validation callback for the UDP transport's TLS layer: it accepts a certificate that strict
+/// validation rejected only when its fingerprint is the one already accepted on the main connection.
+pub(super) fn udp_callback(
+    certificate: &x509_cert::Certificate,
+) -> anyhow::Result<CertificateValidationCallback> {
+    use x509_cert::der::Encode as _;
+
+    let der = certificate
+        .to_der()
+        .context("Encoding the server certificate failed")?;
+    let expected = fingerprint(&der);
+    Ok(Arc::new(move |presented, endpoint, reason| {
+        if same_certificate(&expected, presented) {
+            tracing::debug!(
+                endpoint,
+                "UDP transport presented the accepted server certificate"
+            );
+            true
+        } else {
+            tracing::warn!(
+                endpoint,
+                presented = %fingerprint(presented),
+                expected = %expected,
+                %reason,
+                "UDP transport presented a different server certificate; rejecting it"
+            );
+            false
+        }
+    }))
+}
+
 /// Collects the certificate the TLS handshake had to accept despite failed validation.
 #[derive(Clone, Default)]
 pub(super) struct ValidationRecorder {
@@ -368,6 +405,13 @@ mod tests {
         assert_eq!(civil_date(0), "1970-01-01");
         assert_eq!(civil_date(20_453), "2025-12-31");
         assert_eq!(civil_date(19_782), "2024-02-29");
+    }
+
+    #[test]
+    fn a_udp_certificate_must_match_the_accepted_fingerprint() {
+        let expected = fingerprint(b"the accepted certificate");
+        assert!(same_certificate(&expected, b"the accepted certificate"));
+        assert!(!same_certificate(&expected, b"another certificate"));
     }
 
     #[test]

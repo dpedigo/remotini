@@ -2,7 +2,10 @@
 //! monitors, codecs).
 
 use ironrdp::connector::{AudioPlaybackMode, BitmapConfig, Credentials, DesktopSize};
-use ironrdp::pdu::gcc::{ConnectionType, RdpVersion};
+use ironrdp::pdu::gcc::{
+    ClientClusterData, ConnectionType, MultiTransportFlags, RdpVersion, RedirectionFlags,
+    RedirectionVersion,
+};
 use ironrdp::pdu::rdp::capability_sets::{
     MajorPlatformType, RailSupportLevel, client_codecs_capabilities,
 };
@@ -35,6 +38,27 @@ pub(super) fn initial_plan(params: &ConnectParams) -> Option<MonitorPlan> {
             tracing::warn!(%error, "unusable monitor layout; connecting with a single monitor");
             None
         }
+    }
+}
+
+/// The multitransport flags announced: reliable UDP, with the Soft-Sync handover from TCP.
+pub(super) fn reliable_udp_multitransport_flags(enabled: bool) -> Option<MultiTransportFlags> {
+    enabled.then_some(
+        MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+    )
+}
+
+/// GCC Client Cluster Data, as mstsc sends it. Redirection version 6 implies multitransport support;
+/// without UDP version 5 is advertised.
+pub(super) fn client_cluster_data(udp: bool) -> ClientClusterData {
+    ClientClusterData {
+        flags: RedirectionFlags::REDIRECTION_SUPPORTED,
+        redirection_version: if udp {
+            RedirectionVersion::V6
+        } else {
+            RedirectionVersion::V5
+        },
+        redirected_session_id: 0,
     }
 }
 
@@ -186,7 +210,7 @@ pub(super) fn build_config(
         }),
         compression_type: Some(CompressionType::Rdp61),
         pointer_software_rendering: false,
-        multitransport_flags: None,
+        multitransport_flags: reliable_udp_multitransport_flags(params.udp),
         // Only with the graphics pipeline channel registered above, or the desktop stays blank.
         support_dyn_vc_gfx_protocol: params.graphics_pipeline,
         rdp_version: RdpVersion::V5_PLUS,
@@ -251,6 +275,24 @@ mod tests {
         assert!(
             performance_flags(&only_smoothing).contains(PerformanceFlags::ENABLE_FONT_SMOOTHING)
         );
+    }
+
+    #[test]
+    fn udp_announces_reliable_udp_and_soft_sync() {
+        assert_eq!(reliable_udp_multitransport_flags(false), None);
+        let flags = reliable_udp_multitransport_flags(true).unwrap();
+        assert!(flags.contains(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR));
+        assert!(flags.contains(MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP));
+    }
+
+    #[test]
+    fn cluster_data_advertises_multitransport_only_with_udp() {
+        let with_udp = client_cluster_data(true);
+        assert_eq!(with_udp.redirection_version, RedirectionVersion::V6);
+        assert_eq!(with_udp.flags, RedirectionFlags::REDIRECTION_SUPPORTED);
+        assert_eq!(with_udp.redirected_session_id, 0);
+        let without_udp = client_cluster_data(false);
+        assert_eq!(without_udp.redirection_version, RedirectionVersion::V5);
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub(super) struct ProfileFile {
     visual_effects: VisualEffectsFile,
     clipboard: bool,
     audio: bool,
+    udp: bool,
     microphone: bool,
     /// Node name; omitted for the system default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +68,7 @@ impl From<&Profile> for ProfileFile {
             visual_effects,
             clipboard,
             audio,
+            udp,
             microphone,
             microphone_device,
             camera,
@@ -102,6 +104,7 @@ impl From<&Profile> for ProfileFile {
             visual_effects: mode,
             clipboard: *clipboard,
             audio: *audio,
+            udp: *udp,
             microphone: *microphone,
             microphone_device: device_id(microphone_device),
             camera: *camera,
@@ -131,6 +134,7 @@ impl From<ProfileFile> for Profile {
             visual_effects,
             clipboard,
             audio,
+            udp,
             microphone,
             microphone_device,
             camera,
@@ -174,6 +178,7 @@ impl From<ProfileFile> for Profile {
             visual_effects,
             clipboard,
             audio,
+            udp,
             microphone,
             microphone_device: device_choice(microphone_device),
             camera,
@@ -364,6 +369,7 @@ fullscreen = true
 visual_effects = "custom"
 clipboard = true
 audio = true
+udp = true
 microphone = true
 microphone_device = "alsa_input.usb-Mic_1234.analog-stereo"
 camera = true
@@ -479,6 +485,20 @@ path = "/mnt/scans"
     }
 
     #[test]
+    fn udp_setting_round_trips() {
+        for udp in [true, false] {
+            let profile = Profile {
+                udp,
+                ..Profile::default()
+            };
+            let text = toml::to_string_pretty(&ProfileFile::from(&profile)).unwrap();
+            assert!(text.contains(&format!("udp = {udp}")));
+            let file: ProfileFile = toml::from_str(&text).unwrap();
+            assert_eq!(Profile::from(file), profile);
+        }
+    }
+
+    #[test]
     fn missing_keys_take_their_defaults() {
         let file: ProfileFile = toml::from_str(
             "visual_effects = \"custom\"\n[effects]\nwallpaper = false\n[reconnect]\nenabled = false\n",
@@ -504,6 +524,7 @@ path = "/mnt/scans"
             Profile::from(empty).visual_effects,
             VisualEffects::Automatic
         );
+        assert!(Profile::from(toml::from_str::<ProfileFile>("").unwrap()).udp);
     }
 
     #[test]

@@ -222,19 +222,23 @@ pub(super) struct Reconnector {
     stopped: bool,
     /// Turned off for the rest of the session once it failed repeatedly.
     graphics_pipeline: bool,
+    /// Whether the next connection offers UDP. Turned off for the rest of the session when the
+    /// UDP transport dies after Soft-Sync moved channels to it.
+    udp: bool,
     graphics_health: GraphicsHealth,
     /// A session was established, so failed attempts on the network are retried.
     established: bool,
 }
 
 impl Reconnector {
-    pub(super) fn new(policy: Reconnect, graphics_pipeline: bool) -> Self {
+    pub(super) fn new(policy: Reconnect, graphics_pipeline: bool, udp: bool) -> Self {
         Self {
             policy,
             pending: None,
             outage: None,
             stopped: false,
             graphics_pipeline,
+            udp,
             graphics_health: GraphicsHealth::default(),
             established: false,
         }
@@ -243,6 +247,16 @@ impl Reconnector {
     /// Whether the next connection offers the graphics pipeline.
     pub(super) fn graphics_pipeline(&self) -> bool {
         self.graphics_pipeline
+    }
+
+    /// Whether the next connection offers the UDP transport.
+    pub(super) fn udp(&self) -> bool {
+        self.udp
+    }
+
+    /// UDP is unavailable for the rest of this session; later connections announce no UDP.
+    pub(super) fn udp_unavailable(&mut self) {
+        self.udp = false;
     }
 
     /// The current outage, starting one at `now` if there is none.
@@ -326,7 +340,12 @@ impl Reconnector {
             Ok(end) => return ControlFlow::Break(Ok(end)),
             Err(error) => error,
         };
-        let pending = if fallback::is_graphics_failure(&error) {
+        let pending = if super::udp::is_udp_failure(&error) {
+            let reason = format!("{error:#}");
+            tracing::warn!(%reason, "UDP transport failed; falling back to TCP");
+            self.udp_unavailable();
+            Pending::Refresh("Reconnecting over TCP after the UDP transport failed")
+        } else if fallback::is_graphics_failure(&error) {
             let reason = format!("{error:#}");
             match self.graphics_health.on_failure(now) {
                 Recovery::Refresh => {
@@ -512,6 +531,9 @@ pub(super) struct Carryover {
     pub missing_folders: Vec<String>,
     /// The Microsoft Entra ID key and token, once made: a reconnect reuses or renews the token.
     pub entra: Option<Entra>,
+    /// UDP failed during this session (a bootstrap, or the tunnel before Soft-Sync moved channels
+    /// to it): reconnects announce no UDP.
+    pub udp_unavailable: bool,
 }
 
 /// How waiting for the next attempt ended.
@@ -738,7 +760,7 @@ mod tests {
 
     /// A reconnector whose first session was established and ended after a while with `error`.
     fn ended_with(policy: Reconnect, error: anyhow::Error, now: Instant) -> Reconnector {
-        let mut reconnector = Reconnector::new(policy, true);
+        let mut reconnector = Reconnector::new(policy, true, true);
         reconnector.next(now);
         assert!(ends_again(&mut reconnector, error, HEALTHY_UPTIME, now));
         reconnector
@@ -766,7 +788,7 @@ mod tests {
 
     #[test]
     fn the_first_connection_failing_ends_the_session() {
-        let mut reconnector = Reconnector::new(POLICY, true);
+        let mut reconnector = Reconnector::new(POLICY, true, true);
         assert_eq!(
             reconnector.next(Instant::now()),
             Next::Connect { reason: None }
@@ -776,7 +798,7 @@ mod tests {
 
     #[test]
     fn a_normal_end_or_a_final_failure_ends_the_session() {
-        let mut reconnector = Reconnector::new(POLICY, true);
+        let mut reconnector = Reconnector::new(POLICY, true, true);
         let now = Instant::now();
         let ended = reconnector.session_ended(Ok(SessionEnd::Disconnected), Duration::ZERO, now);
         assert!(matches!(
@@ -883,6 +905,73 @@ mod tests {
             Next::Connect { reason: Some(_) }
         ));
         assert!(!reconnector.graphics_pipeline());
+    }
+
+    #[test]
+    fn a_udp_failure_reconnects_over_tcp_at_once() {
+        let now = Instant::now();
+        let mut reconnector = Reconnector::new(POLICY, true, true);
+        reconnector.next(now);
+        assert!(ends_again(
+            &mut reconnector,
+            anyhow::Error::new(super::super::udp::UdpFailed("closed".to_owned())),
+            HEALTHY_UPTIME,
+            now
+        ));
+        assert!(matches!(
+            reconnector.next(now),
+            Next::Connect { reason: Some(_) }
+        ));
+        assert!(!reconnector.udp());
+        assert!(reconnector.graphics_pipeline());
+    }
+
+    #[test]
+    fn a_bootstrap_failure_keeps_udp_off_across_reconnects_and_user_retries() {
+        let now = Instant::now();
+        let mut reconnector = Reconnector::new(POLICY, true, true);
+        reconnector.next(now);
+        reconnector.udp_unavailable();
+        assert!(!reconnector.udp());
+
+        // An ordinary network drop reconnects without UDP.
+        assert!(ends_again(&mut reconnector, dropped(), HEALTHY_UPTIME, now));
+        assert_eq!(
+            wait(&mut reconnector, now),
+            (Some(backoff(1)), ReconnectStatus::Stopped)
+        );
+        reconnector.waited(Duration::ZERO, now);
+        assert!(matches!(reconnector.next(now), Next::Connect { .. }));
+        assert!(!reconnector.udp());
+
+        // A locked session waits for the user; RetryNow does not bring UDP back.
+        let mut locked = Reconnector::new(POLICY, true, true);
+        locked.next(now);
+        locked.udp_unavailable();
+        assert!(ends_again(
+            &mut locked,
+            anyhow::Error::new(SessionLocked),
+            HEALTHY_UPTIME,
+            now
+        ));
+        assert_eq!(wait(&mut locked, now), (None, ReconnectStatus::Locked));
+        locked.waited(Duration::ZERO, now);
+        assert!(matches!(locked.next(now), Next::Connect { .. }));
+        assert!(!locked.udp());
+
+        // RetryNow after giving up with reconnecting off also keeps UDP off.
+        let off = Reconnect {
+            enabled: false,
+            ..POLICY
+        };
+        let mut stopped = Reconnector::new(off, true, true);
+        stopped.next(now);
+        stopped.udp_unavailable();
+        assert!(ends_again(&mut stopped, dropped(), HEALTHY_UPTIME, now));
+        assert_eq!(wait(&mut stopped, now), (None, ReconnectStatus::Stopped));
+        stopped.waited(Duration::ZERO, now);
+        assert!(matches!(stopped.next(now), Next::Connect { .. }));
+        assert!(!stopped.udp());
     }
 
     #[test]

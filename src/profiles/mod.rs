@@ -123,6 +123,8 @@ pub struct Profile {
     pub visual_effects: VisualEffects,
     pub clipboard: bool,
     pub audio: bool,
+    /// Use the reliable UDP transport when the server offers it, falling back to TCP.
+    pub udp: bool,
     /// Offer a microphone to the remote computer. It starts off in every session.
     pub microphone: bool,
     pub microphone_device: DeviceChoice,
@@ -156,6 +158,7 @@ impl Default for Profile {
             visual_effects: VisualEffects::default(),
             clipboard: true,
             audio: true,
+            udp: true,
             microphone: false,
             microphone_device: DeviceChoice::Default,
             camera: false,

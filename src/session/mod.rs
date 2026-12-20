@@ -16,6 +16,7 @@ mod graphics;
 mod layout;
 mod reconnect;
 mod resize;
+mod udp;
 
 pub use drives::{SharedFolder, check_path as check_shared_path};
 pub use entra::{
@@ -84,6 +85,9 @@ pub struct ConnectParams {
     /// Keep the remote session from locking or going idle: after [`connected::input::IDLE_NUDGE_AFTER`]
     /// without input, send a mouse move to where the pointer already is.
     pub prevent_lock: bool,
+    /// Offer the reliable UDP transport (MS-RDPEUDP / MS-RDPEMT) when the server supports it;
+    /// falls back to TCP if it does not come up or fails.
+    pub udp: bool,
     /// Local folders the remote computer sees as drives.
     pub shared_folders: Vec<SharedFolder>,
     /// The local keyboard layout, by its XKB description ("German (Neo 2)"). The server is told
@@ -113,6 +117,7 @@ impl ConnectParams {
             reconnect: Reconnect::default(),
             graphics_pipeline: true,
             prevent_lock: false,
+            udp: true,
             shared_folders: Vec::new(),
             keyboard_layout: None,
         }
@@ -639,7 +644,8 @@ async fn run_session(
         desired: reconnect::Desired::offering(params.microphone.as_ref(), params.camera.as_ref()),
         ..reconnect::Carryover::default()
     };
-    let mut reconnector = reconnect::Reconnector::new(params.reconnect, params.graphics_pipeline);
+    let mut reconnector =
+        reconnect::Reconnector::new(params.reconnect, params.graphics_pipeline, params.udp);
     loop {
         let reason = match reconnector.next(Instant::now()) {
             reconnect::Next::Connect { reason } => reason,
@@ -682,6 +688,7 @@ async fn run_session(
             .as_ref()
             .map_or_else(|| params.clone(), |layout| layout.apply_to(params));
         attempt_params.graphics_pipeline = reconnector.graphics_pipeline();
+        attempt_params.udp = reconnector.udp() && !carry.udp_unavailable;
         let connected =
             match connect::connect(&attempt_params, channels, &mut commands, events, &mut carry)
                 .await

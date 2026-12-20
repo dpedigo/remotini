@@ -407,6 +407,7 @@ pub(super) fn display_page() -> (DisplayRows, gtk::ScrolledWindow) {
 pub(super) struct AdvancedRows {
     pub(super) clipboard: adw::SwitchRow,
     pub(super) audio: adw::SwitchRow,
+    pub(super) udp: adw::SwitchRow,
     pub(super) microphone: DeviceRows,
     pub(super) camera: DeviceRows,
     pub(super) folders: Rc<FolderRows>,
@@ -433,6 +434,13 @@ pub(super) fn advanced_page() -> (AdvancedRows, gtk::ScrolledWindow) {
         .build();
     resources_group.add(&clipboard);
     resources_group.add(&audio);
+    let udp = adw::SwitchRow::builder()
+        .title("UDP transport")
+        .subtitle("Use UDP when the server offers it, falling back to TCP")
+        .active(Profile::default().udp)
+        .build();
+    let transport_group = adw::PreferencesGroup::builder().title("Connection").build();
+    transport_group.add(&udp);
     let microphone = DeviceRows::new(DeviceKind::Microphone);
     let camera = DeviceRows::new(DeviceKind::Camera);
     let devices_group = adw::PreferencesGroup::builder()
@@ -477,6 +485,7 @@ pub(super) fn advanced_page() -> (AdvancedRows, gtk::ScrolledWindow) {
     reconnect_group.add(&minutes);
     let page = form_page(&[
         &resources_group,
+        &transport_group,
         &devices_group,
         &folders.group,
         &input_group,
@@ -485,6 +494,7 @@ pub(super) fn advanced_page() -> (AdvancedRows, gtk::ScrolledWindow) {
     let rows = AdvancedRows {
         clipboard,
         audio,
+        udp,
         microphone,
         camera,
         folders,
@@ -665,6 +675,7 @@ impl ConnectWindow {
             visual_effects,
             clipboard,
             audio,
+            udp,
             microphone,
             microphone_device,
             camera,
@@ -689,6 +700,7 @@ impl ConnectWindow {
         self.show_visual_effects(*visual_effects);
         self.advanced.clipboard.set_active(*clipboard);
         self.advanced.audio.set_active(*audio);
+        self.advanced.udp.set_active(*udp);
         self.advanced
             .microphone
             .show(*microphone, microphone_device);
@@ -801,6 +813,7 @@ impl ConnectWindow {
                 .unwrap_or_else(|| VisualEffects::Custom(self.display.effects.read())),
             clipboard: self.advanced.clipboard.is_active(),
             audio: self.advanced.audio.is_active(),
+            udp: self.advanced.udp.is_active(),
             microphone,
             microphone_device,
             camera,

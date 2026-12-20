@@ -29,6 +29,8 @@ ironrdp-rdpsnd-native = { git = "https://github.com/Devolutions/IronRDP", rev = 
 ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
 ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280", features = ["rustls"] }
 ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
+ironrdp-rdpeudp = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
+ironrdp-rdpeudp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280", features = ["rustls-aws-lc-rs"] }
 # libloading: use the system OpenH264, not Cisco's downloaded binary (see session/graphics/h264.rs).
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }

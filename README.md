@@ -9,6 +9,7 @@ On Wayland, apps can't place windows or span one window across monitors. Remotin
 - **Multi-monitor:** one window per local monitor (all of them, or the ones chosen), following the physical arrangement in full screen.
 - **Live resize:** the remote desktop follows the window size.
 - **Graphics pipeline** with H.264, ClearCodec and RemoteFX Progressive, falling back to classic graphics if the pipeline keeps failing.
+- **UDP transport** (MS-RDPEUDP / MS-RDPEMT) for dynamic channels when the server offers it, falling back to TCP.
 - **Low overhead:** little CPU and power use; graphics pause while no session window is visible.
 - **Sign-in** with NLA (username and password), on the remote login screen (TLS only), or with Microsoft Entra ID in the browser.
 - **Server certificates** checked against the system trust store, then trusted on first use and pinned.
@@ -63,6 +64,7 @@ remotini --list | --version | --help
 | `--fullscreen`, `--windowed` | Opens the session windows full screen, each on its monitor, or as normal windows |
 | `--share FOLDER` | Shares the folder with the remote computer, as a drive named after it. Can be given more than once |
 | `--classic-graphics` | Uses classic bitmap updates instead of the graphics pipeline |
+| `--udp`, `--no-udp` | Uses the reliable UDP transport when the server offers it (default), or connects over TCP only |
 | `--list` | Prints the names of the saved connections |
 
 Options given on the command line override the saved connection or `.rdp` file. Each launch is its own process, so several sessions can run side by side.
@@ -92,6 +94,7 @@ The remote computer is told the keyboard layout active when the session connects
 - **Sign in with** (General): Password, Remote login screen, or Microsoft Entra ID. Entra ID is for computers joined to Microsoft Entra ID that allow Entra sign-in for Remote Desktop. The host must be the computer's name, not its IP address, and the username (`user@domain`), if given, picks the account. When connecting, Remotini opens the sign-in page in the browser. When the browser asks whether to open the link with Remotini, allow it. Remotini registers itself for these links (`remotini-entra.desktop` in `~/.local/share/applications`). If the browser doesn't offer Remotini, copy the `ms-appx-web://…` address from the browser's developer tools (Network) into Remotini's dialog. The sign-in lasts for the session, reconnects included. With **Stay signed in**, a saved connection keeps it in the system keyring, and later connections skip the browser until Microsoft asks for a new sign-in.
 - **Send system shortcuts** (Advanced): when Super, Alt+Tab and similar keys go to the remote computer: in full screen only (default), always, or never. The keyboard button in the header bar switches it during a session.
 - **Prevent screen lock** (Advanced): keeps the remote computer from locking or showing you as away.
+- **UDP transport** (Advanced): uses the reliable UDP transport when the server offers it, moving dynamic channels (such as the graphics pipeline) onto it; if it cannot come up or fails, the session continues over TCP. On by default.
 - **Microphone** and **Camera** (Advanced): offer a local device to the remote computer. Both start off in every session; the header bar's device buttons turn them on and pick the device. When a remote app asks for a device that is off, a notification offers to turn it on. While off, the remote computer gets silence or black frames. With "System default", a camera a remote app is using stays until the app stops using it, even if the default changes; the microphone follows the default at once. If a device is unplugged or stops working, its button says why, the remote computer gets silence or black frames, and the device is opened again once it is back. While the camera is on, remote apps can change its settings (brightness, contrast, exposure, focus, white balance, pan, tilt, zoom, whichever the camera has). Changes apply to the local camera and stay after the session ends.
 - **Shared folders** (Advanced): local folders the remote computer sees as drives: `\\tsclient\NAME`, and "NAME on COMPUTER" in File Explorer. The remote computer can read, change and delete anything in them; symbolic links are not followed. A folder that isn't there when the session connects isn't shared, and a notification says so. A copy in progress fails if the connection drops.
 - **Monitors** (Display): a single monitor, all of them, or chosen ones, saved by connector name. Chosen monitors that aren't connected are skipped.

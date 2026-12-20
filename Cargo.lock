@@ -2199,6 +2199,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpemt"
+version = "0.1.1"
+source = "git+https://github.com/Devolutions/IronRDP?rev=a150b280#a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-error",
+ "subtle",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpeudp"
+version = "0.1.2"
+source = "git+https://github.com/Devolutions/IronRDP?rev=a150b280#a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-error",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpeudp-tokio"
+version = "0.4.0"
+source = "git+https://github.com/Devolutions/IronRDP?rev=a150b280#a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842"
+dependencies = [
+ "bytes",
+ "ironrdp-async",
+ "ironrdp-core",
+ "ironrdp-error",
+ "ironrdp-pdu",
+ "ironrdp-rdpemt",
+ "ironrdp-rdpeudp",
+ "ironrdp-tls",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp-rdpexps"
 version = "0.1.0"
 source = "git+https://github.com/Devolutions/IronRDP?rev=a150b280#a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842"
@@ -3769,6 +3810,8 @@ dependencies = [
  "ironrdp-rdpdr-native",
  "ironrdp-rdpeai",
  "ironrdp-rdpecam",
+ "ironrdp-rdpeudp",
+ "ironrdp-rdpeudp-tokio",
  "ironrdp-rdpfile",
  "ironrdp-rdpsnd-native",
  "ironrdp-tls",

@@ -49,6 +49,7 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 | New UI → session request | `SessionCommand` (`session/mod.rs`), handled in `session/connected/mod.rs`; decide whether it survives a reconnect |
 | New session → UI notice | `SessionEvent` (`session/mod.rs`), handled in `ui/remote/controller.rs` |
 | Connector config, channels, TLS, NLA | `session/connect/`: the sequence and channels in `mod.rs`, what the client announces in `config.rs`, failure messages in `errors.rs` |
+| UDP transport (MS-RDPEUDP, multitransport) | `session/udp.rs` (request decisions, bootstrap, tunnel state); the bootstrap during connection in `session/connect/mod.rs`, requests and the tunnel of a live connection in `session/connected/mod.rs`; certificate check in `session/connect/trust.rs`; UDP turned off for the session after a failure in `session/reconnect.rs` |
 | Certificate trust | `session/connect/trust.rs`, `ui/remote/dialogs.rs` |
 | Microsoft Entra ID sign-in | `session/entra.rs` (token, assertion), `session/entra/redirect.rs` (handler registration, the browser's hand-over; `--entra-redirect` in `cli.rs`), the exchange in `session/connect/mod.rs`, the dialog in `ui/remote/dialogs.rs`, the kept sign-in in `ui/connect/signin.rs` |
 | Reconnect policy, error classification | `session/reconnect.rs` |

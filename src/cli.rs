@@ -31,6 +31,8 @@ Options:
                    Can be given more than once
   --classic-graphics
                    Ask for classic bitmap updates instead of the graphics pipeline (H.264)
+  --udp            Use the reliable UDP transport when the server offers it (default)
+  --no-udp         Connect over TCP only
   --list           Print the names of the saved connections, one per line
   --version        Print the version
   -h, --help       Show this help
@@ -70,6 +72,8 @@ pub struct Overrides {
     pub sign_in: Option<SignIn>,
     pub monitors: Option<Monitors>,
     pub fullscreen: Option<bool>,
+    /// Whether to offer the reliable UDP transport.
+    pub udp: Option<bool>,
     /// Folders to share, in addition to the connection's.
     pub share: Vec<PathBuf>,
 }
@@ -85,6 +89,7 @@ impl Overrides {
             sign_in,
             monitors,
             fullscreen,
+            udp,
             share,
         } = self;
         if let Some(username) = username {
@@ -98,6 +103,9 @@ impl Overrides {
         }
         if let Some(fullscreen) = *fullscreen {
             profile.fullscreen = fullscreen;
+        }
+        if let Some(udp) = *udp {
+            profile.udp = udp;
         }
         for path in share {
             let folders = &mut profile.shared_folders;
@@ -253,6 +261,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--classic-graphics" => {
                 no_value()?;
                 options.classic_graphics = true;
+            }
+            "--udp" => {
+                no_value()?;
+                options.overrides.udp = Some(true);
+            }
+            "--no-udp" => {
+                no_value()?;
+                options.overrides.udp = Some(false);
             }
             _ => return Err(format!("Unknown option {flag}")),
         }
@@ -483,6 +499,16 @@ mod tests {
     }
 
     #[test]
+    fn udp_options_override_the_profile() {
+        assert_eq!(run(&["--no-udp", "h"]).options.overrides.udp, Some(false));
+        assert_eq!(run(&["--udp", "h"]).options.overrides.udp, Some(true));
+        assert_eq!(
+            error(&["--no-udp=yes", "h"]),
+            "--no-udp doesn't take a value"
+        );
+    }
+
+    #[test]
     fn help_version_and_list() {
         assert!(matches!(args(&["--connect", "-h"]), Ok(Command::Help)));
         assert!(matches!(args(&["--version"]), Ok(Command::Version)));
@@ -633,6 +659,7 @@ mod tests {
             sign_in: Some(SignIn::LoginScreen),
             monitors: Some(Monitors::All),
             fullscreen: Some(false),
+            udp: Some(false),
             share: vec!["/a/Docs".into(), "/b/Docs".into()],
         };
         assert!(!overrides.is_empty());
@@ -641,6 +668,7 @@ mod tests {
         assert_eq!(profile.sign_in, SignIn::LoginScreen);
         assert_eq!(profile.monitors, Monitors::All);
         assert!(!profile.fullscreen);
+        assert!(!profile.udp);
         let names: Vec<&str> = profile
             .shared_folders
             .iter()
