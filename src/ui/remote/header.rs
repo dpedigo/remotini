@@ -28,6 +28,8 @@ const DWELL: Duration = Duration::from_millis(500);
 const MIN_BAR_WIDTH: f64 = 360.0;
 /// Style class of the bar while it is a fullscreen overlay.
 pub const FULLSCREEN_BAR_CLASS: &str = "remotini-fullscreen-bar";
+/// On the session's toolbar view while the bar hangs over the desktop in full screen.
+pub const FULLSCREEN_TOOLBAR_CLASS: &str = "remotini-fullscreen";
 /// How long the pointer must stay away from the bar before it is hidden again.
 const HIDE_DELAY: Duration = Duration::from_millis(500);
 

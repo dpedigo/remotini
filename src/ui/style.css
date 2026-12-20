@@ -24,6 +24,12 @@ headerbar.remotini-fullscreen-bar {
   margin: 0 12px 12px 12px;
 }
 
+/* An unfocused window's top bar is drawn at half opacity; in full screen nothing is behind the bar
+   but the remote desktop, which would show through and make it hard to read. */
+toolbarview.remotini-fullscreen > .top-bar:backdrop > windowhandle {
+  filter: none;
+}
+
 /* Microphone and camera buttons in the session header. Off is dimmed; a remote application asking
    for an off device gets a dot; sending is red; a device that should work but doesn't is amber. */
 image.remotini-capture-off {

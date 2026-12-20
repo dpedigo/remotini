@@ -8,7 +8,10 @@ use gtk::gio;
 
 use super::capture::{CaptureControls, CaptureState, icon};
 use super::geometry::WindowDesc;
-use super::header::{FULLSCREEN_BAR_CLASS, TopBarReveal, build_header_bar, shortcuts_tooltip};
+use super::header::{
+    FULLSCREEN_BAR_CLASS, FULLSCREEN_TOOLBAR_CLASS, TopBarReveal, build_header_bar,
+    shortcuts_tooltip,
+};
 use super::plan::monitor_rect;
 use super::reconnect::ReconnectOverlay;
 use super::texture::DesktopTexture;
@@ -255,8 +258,10 @@ impl MonitorWindow {
         });
         if overlay {
             self.bar.add_css_class(FULLSCREEN_BAR_CLASS);
+            self.toolbar.add_css_class(FULLSCREEN_TOOLBAR_CLASS);
         } else {
             self.bar.remove_css_class(FULLSCREEN_BAR_CLASS);
+            self.toolbar.remove_css_class(FULLSCREEN_TOOLBAR_CLASS);
         }
         self.toolbar.set_reveal_top_bars(!overlay);
     }
