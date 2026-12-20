@@ -177,6 +177,8 @@ pub(super) fn build_config(
         enable_audio_playback: false,
         // INFO_AUDIOCAPTURE: the server may open AUDIO_INPUT.
         enable_audio_capture: microphone,
+        // Only with the RDPAUDIO_* endpoint channels registered, which Remotini doesn't.
+        redirect_multiple_audio_devices: false,
         audio_playback_mode: Some(if audio {
             AudioPlaybackMode::Client
         } else {
@@ -198,6 +200,7 @@ pub(super) fn build_config(
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,

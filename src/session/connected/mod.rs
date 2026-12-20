@@ -19,6 +19,7 @@ use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::Database;
 use ironrdp::pdu::Action;
 use ironrdp::pdu::rdp::capability_sets::InputFlags;
+use ironrdp::pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
 use ironrdp::rdpdr::Rdpdr;
 use ironrdp::session::image::DecodedImage;
@@ -54,11 +55,6 @@ type Commands = UnboundedReceiver<SessionCommand>;
 
 const REDIRECT_UNSUPPORTED: &str =
     "The server asked to redirect the connection, which is not supported yet";
-
-/// `errorInfo` of a Set Error Info PDU when the remote session locked and Windows disconnected it.
-/// MS-RDPBCGR doesn't list it; Windows sends it for a session signed in with Microsoft Entra ID,
-/// whose lock screen can't be unlocked over RDP.
-const ERRINFO_SESSION_LOCKED: u32 = 0x0000_001C;
 
 /// How long to wait for the server to acknowledge a disconnect before dropping the socket.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -446,7 +442,7 @@ impl<'a> Session<'a> {
         }
         let outputs = match processed {
             Ok(outputs) => {
-                self.follow_image_size();
+                self.follow_graphics_reset();
                 outputs
             }
             Err(error) if closing => {
@@ -454,19 +450,6 @@ impl<'a> Session<'a> {
                 return Ok(Flow::End(SessionEnd::Disconnected));
             }
             Err(error) => {
-                // IronRDP refuses a Set Error Info code it doesn't know; the server is ending the
-                // session all the same.
-                if let Some(code) = server_error_info(action, &payload, self.io_channel_id) {
-                    tracing::info!(
-                        code = %format_args!("{code:#010x}"),
-                        %error,
-                        "the server ended the session with a code IronRDP doesn't know"
-                    );
-                    if code == ERRINFO_SESSION_LOCKED {
-                        return Err(anyhow::Error::new(SessionLocked));
-                    }
-                    return Ok(Flow::End(SessionEnd::ServerEndedWithCode(code)));
-                }
                 // IronRDP's error names the field, not its value: the PDU's start shows what the
                 // server sent. Not for virtual channels, whose data can be the user's clipboard
                 // or files.
@@ -510,24 +493,26 @@ impl<'a> Session<'a> {
         Ok(flow)
     }
 
-    /// The graphics pipeline resizes the image itself when the server resets graphics, which is how
-    /// a server with the pipeline applies a new desktop size (no deactivation-reactivation). Treated
-    /// like a finished reactivation: the UI hears the new size and layout and gets the whole frame.
-    fn follow_image_size(&mut self) {
-        let image = &self.desktop.image;
-        let size = (u32::from(image.width()), u32::from(image.height()));
-        if size == self.desktop.size {
+    /// A server with the graphics pipeline applies a Display Control layout by resetting graphics,
+    /// without a deactivation-reactivation (MS-RDPEDISP 1.3), and the pipeline resizes the image
+    /// itself. Treated like a finished reactivation, even when the size stays the same (a new scale
+    /// or monitor layout): the UI hears the new size and layout and gets the whole frame.
+    fn follow_graphics_reset(&mut self) {
+        let Some((width, height)) = self.stage.take_graphics_output_reset() else {
             return;
+        };
+        let size = (u32::from(width), u32::from(height));
+        if size != self.desktop.size {
+            tracing::info!(width = size.0, height = size.1, "graphics output resized");
+            self.desktop.size = size;
         }
-        tracing::info!(width = size.0, height = size.1, "graphics output resized");
-        self.desktop.size = size;
         self.desktop_changed(Instant::now());
     }
 
     /// After a reactivation or a graphics pipeline reset: the UI hears the new size (through the
     /// layout) and gets the whole frame.
     fn desktop_changed(&mut self, now: Instant) {
-        self.resizer.reactivated(now);
+        self.resizer.reactivated(now, self.desktop.size);
         self.announce_layout();
         self.publish_full_frame();
     }
@@ -603,13 +588,18 @@ impl<'a> Session<'a> {
                 }
                 ActiveStageOutput::Terminate(reason) => {
                     self.publish_damage(&damage);
-                    return Ok(Flow::End(self.end_reason(&reason)));
+                    return self.end_reason(&reason).map(Flow::End);
                 }
                 ActiveStageOutput::DeactivateAll => flow = Flow::Reactivate,
                 ActiveStageOutput::ServerRedirection(_) => bail!(REDIRECT_UNSUPPORTED),
                 ActiveStageOutput::LogonErrors(info) => {
                     tracing::info!(?info, "server reported a logon notice");
                 }
+                ActiveStageOutput::ServerStatus(status) => {
+                    tracing::info!(?status, "server reported its status");
+                }
+                // No multitransport is announced, so the server sends no requests.
+                ActiveStageOutput::MultitransportRequest(_) => {}
                 ActiveStageOutput::AutoDetect(request) => {
                     tracing::info!(?request, "server reported network characteristics");
                 }
@@ -639,18 +629,33 @@ impl<'a> Session<'a> {
         Ok(flow)
     }
 
-    fn end_reason(&self, reason: &GracefulDisconnectReason) -> SessionEnd {
+    /// How the session ended, or `SessionLocked` when Windows disconnected it because it locked.
+    fn end_reason(&mut self, reason: &GracefulDisconnectReason) -> anyhow::Result<SessionEnd> {
+        let error_info = self.stage.take_server_error_info();
         if self.closing.is_some() {
-            return SessionEnd::Disconnected;
+            return Ok(SessionEnd::Disconnected);
         }
-        match reason {
+        Ok(match reason {
             GracefulDisconnectReason::UserInitiated => SessionEnd::Disconnected,
             GracefulDisconnectReason::ServerInitiated => SessionEnd::ServerEnded(None),
             GracefulDisconnectReason::Other(description) => {
-                tracing::info!(%description, "server ended the session");
-                SessionEnd::ServerEnded(Some(capitalize(description)))
+                tracing::info!(
+                    code = ?error_info.map(|info| format!("{:#010x}", info.as_u32())),
+                    %description,
+                    "server ended the session"
+                );
+                match error_info {
+                    // Windows' disconnect-on-lock policy (MS-RDPBCGR doesn't list the code): on by
+                    // default for Microsoft Entra ID sign-ins, whose lock screen can't be unlocked
+                    // over RDP.
+                    Some(ErrorInfo::ProtocolIndependentCode(
+                        ProtocolIndependentCode::SessionLocked,
+                    )) => return Err(anyhow::Error::new(SessionLocked)),
+                    Some(ErrorInfo::Unknown(code)) => SessionEnd::ServerEndedWithCode(code),
+                    _ => SessionEnd::ServerEnded(Some(capitalize(description))),
+                }
             }
-        }
+        })
     }
 
     // ---- commands ----------------------------------------------------------------------------
@@ -789,7 +794,7 @@ impl<'a> Session<'a> {
                     Some(Ok(bytes)) => {
                         tracing::debug!(?request, "requesting a new desktop layout");
                         self.write(&bytes).await?;
-                        self.resizer.sent(now, request);
+                        self.resizer.sent(now, request, self.desktop.size);
                     }
                     Some(Err(error)) => {
                         tracing::warn!(%error, "could not encode the resize request; dropping it");
@@ -905,35 +910,11 @@ async fn notified(notify: &Option<Arc<tokio::sync::Notify>>) {
 /// The virtual channel `frame` carries data for, if any: X.224 data on a channel other than the
 /// I/O channel.
 fn virtual_channel_of(action: Action, frame: &[u8], io_channel_id: u16) -> Option<u16> {
-    let (channel_id, _) = send_data(action, frame)?;
-    (channel_id != io_channel_id).then_some(channel_id)
-}
-
-/// The channel and user data of `frame`, if it is X.224 data (an MCS Send Data Indication).
-fn send_data(action: Action, frame: &[u8]) -> Option<(u16, &[u8])> {
     if action != Action::X224 {
         return None;
     }
     let data = ironrdp::pdu::mcs::decode_send_data_indication(frame).ok()?;
-    Some((data.channel_id, data.user_data))
-}
-
-/// The `errorInfo` of `frame`, if it is a Set Error Info PDU (MS-RDPBCGR 2.2.5.1.1) on the I/O
-/// channel, read by hand. After the Share Control Header (6 bytes) and the Share Data Header (12
-/// bytes): `pduType` says data PDU, `pduType2` Set Error Info, and nothing is compressed.
-fn server_error_info(action: Action, frame: &[u8], io_channel_id: u16) -> Option<u32> {
-    const PDUTYPE_DATAPDU: u16 = 0x7;
-    const PDUTYPE2_SET_ERROR_INFO_PDU: u8 = 0x2F;
-    const PACKET_COMPRESSED: u8 = 0x20;
-    let (channel_id, pdu) = send_data(action, frame)?;
-    if channel_id != io_channel_id {
-        return None;
-    }
-    let pdu_type = u16::from_le_bytes(pdu.get(2..4)?.try_into().ok()?);
-    let is_error_info = pdu_type & 0xF == PDUTYPE_DATAPDU
-        && *pdu.get(14)? == PDUTYPE2_SET_ERROR_INFO_PDU
-        && *pdu.get(15)? & PACKET_COMPRESSED == 0;
-    is_error_info.then_some(u32::from_le_bytes(pdu.get(18..22)?.try_into().ok()?))
+    (data.channel_id != io_channel_id).then_some(data.channel_id)
 }
 
 /// How many bytes of a PDU that failed to process are logged.
@@ -967,22 +948,23 @@ mod tests {
     }
 
     #[test]
-    fn reads_an_error_info_code_ironrdp_refuses() {
+    fn windows_session_locked_pdu_decodes() {
+        use ironrdp::pdu::rdp::headers::{ShareControlPdu, ShareDataPdu};
+        use ironrdp::pdu::rdp::server_error_info::ServerSetErrorInfoPdu;
         let frame = hex(LOCKED);
-        assert_eq!(
-            server_error_info(Action::X224, &frame, 1003),
-            Some(ERRINFO_SESSION_LOCKED)
-        );
-        // Not the I/O channel, not X.224, or cut short: not an error info.
-        assert_eq!(server_error_info(Action::X224, &frame, 1004), None);
-        assert_eq!(server_error_info(Action::FastPath, &frame, 1003), None);
-        assert_eq!(server_error_info(Action::X224, &frame[..30], 1003), None);
-        // IronRDP refuses the code, which is why it is read by hand.
-        let user_data = &frame[14..];
-        assert!(
-            ironrdp::core::decode::<ironrdp::pdu::rdp::headers::ShareControlHeader>(user_data)
-                .is_err()
-        );
+        let data = ironrdp::pdu::mcs::decode_send_data_indication(&frame).unwrap();
+        let header =
+            ironrdp::core::decode::<ironrdp::pdu::rdp::headers::ShareControlHeader>(data.user_data)
+                .unwrap();
+        let ShareControlPdu::Data(data) = header.share_control_pdu else {
+            panic!("not a data PDU");
+        };
+        assert!(matches!(
+            data.share_data_pdu,
+            ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
+                ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::SessionLocked)
+            ))
+        ));
     }
 
     #[test]

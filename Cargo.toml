@@ -9,7 +9,7 @@ repository = "https://github.com/dpedigo/remotini"
 publish = false
 
 [dependencies]
-ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243", features = [
+ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280", features = [
     "connector",
     "session",
     "graphics",
@@ -22,20 +22,20 @@ ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243", fe
     "rdpdr",
     "rdpsnd",
 ] }
-ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
+ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
 # Without the default Opus and AAC codecs: Windows servers do not offer Opus.
-ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
-ironrdp-rdpsnd-native = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243", default-features = false }
-ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
-ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243", features = ["rustls"] }
-ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
+ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
+ironrdp-rdpsnd-native = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280", default-features = false }
+ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280", features = ["rustls"] }
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
 # libloading: use the system OpenH264, not Cisco's downloaded binary (see session/graphics/h264.rs).
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }
-ironrdp-rdpfile = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
-ironrdp-propertyset = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
-ironrdp-rdpeai = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
-ironrdp-rdpecam = { git = "https://github.com/Devolutions/IronRDP", rev = "88588243" }
+ironrdp-rdpfile = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
+ironrdp-propertyset = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
+ironrdp-rdpeai = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
+ironrdp-rdpecam = { git = "https://github.com/Devolutions/IronRDP", rev = "a150b280" }
 # Encodes the black frame for a camera that is off.
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 # Reads the XKB rules, to name the local keyboard layout to the server (session/connect/keyboard/rules.rs).

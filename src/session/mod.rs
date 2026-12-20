@@ -469,7 +469,7 @@ pub enum SessionEnd {
     SignInCancelled,
     /// The remote computer ended the session, with its reason when it gave one.
     ServerEnded(Option<String>),
-    /// The remote computer ended the session with a Set Error Info code IronRDP doesn't know.
+    /// The remote computer ended the session with a Set Error Info code IronRDP has no name for.
     ServerEndedWithCode(u32),
     /// The server rejected the user name or password; the message says so.
     CredentialsRejected(String),

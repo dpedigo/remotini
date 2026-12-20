@@ -1,5 +1,10 @@
 //! Resize bookkeeping: debounce, clamp, one request in flight, retry until Display Control is ready.
 //!
+//! A request in flight is answered by the graphics reset or reactivation that changes the desktop
+//! away from the size it had when the request went out (to the size asked for, or to one the server
+//! chose), or by any reset when only the scale or monitor layout changes. A reset at the old size
+//! (after sign-in, say) leaves it waiting. A request nobody answers is sent once more.
+//!
 //! This is pure state with explicit clocks so it can be unit tested; the session does the I/O.
 
 use std::time::Duration;
@@ -68,6 +73,31 @@ impl Request {
             Self::Monitors(plan) => plan.scale(),
         }
     }
+
+    /// The desktop size this request asks for.
+    fn desktop(&self) -> (u32, u32) {
+        match self {
+            Self::Single(size) => (size.width, size.height),
+            Self::Monitors(plan) => plan.desktop(),
+        }
+    }
+}
+
+/// A request sent and not answered yet.
+#[derive(Debug)]
+struct InFlight {
+    request: Request,
+    /// The desktop size when it was sent.
+    from: (u32, u32),
+    /// When to stop waiting for the answer.
+    until: Instant,
+}
+
+impl InFlight {
+    /// Whether a graphics reset or reactivation to `size` answers this request.
+    fn answered_by(&self, size: (u32, u32)) -> bool {
+        self.request.desktop() == self.from || size != self.from
+    }
 }
 
 #[derive(Debug)]
@@ -75,10 +105,12 @@ pub(super) struct Resizer {
     wanted: Option<Request>,
     /// When to look at `wanted` next.
     due: Option<Instant>,
-    /// Set after a request was sent, until the server reactivates (or this time passes).
-    in_flight_until: Option<Instant>,
+    /// Set after a request was sent, until the server answers it or the wait times out.
+    in_flight: Option<InFlight>,
     /// The last request that went out; an identical request is not sent again.
     last_sent: Option<Request>,
+    /// A request that timed out once and was sent again; it is not sent a third time.
+    resent: Option<Request>,
     /// The scale factor the server is currently using (updated when a reactivation applies a request).
     applied_scale: u32,
     /// The monitor layout the server is currently using, if one was advertised or requested.
@@ -96,8 +128,9 @@ impl Resizer {
         Self {
             wanted: None,
             due: None,
-            in_flight_until: None,
+            in_flight: None,
             last_sent: None,
+            resent: None,
             applied_scale: MonitorLayoutEntry::adjust_desktop_scale_factor(initial_scale),
             applied_plan: initial_plan,
             retrying_since: None,
@@ -145,14 +178,21 @@ impl Resizer {
             return None;
         }
         self.due = None;
-        if let Some(until) = self.in_flight_until {
-            if until > now {
-                // Wait for the reactivation (or the timeout) before sending the merged latest request.
-                self.due = self.wanted.is_some().then_some(until);
+        if let Some(in_flight) = &self.in_flight {
+            if in_flight.until > now {
+                // Wait for the answer (or the timeout) before sending the merged latest request.
+                self.due = Some(in_flight.until);
                 return None;
             }
-            tracing::debug!("resize was not answered in time; allowing a new one");
-            self.in_flight_until = None;
+            let in_flight = self.in_flight.take().expect("checked above");
+            if self.resent.as_ref() == Some(&in_flight.request) {
+                tracing::debug!("resize was not answered again; allowing a new one");
+            } else {
+                tracing::debug!("resize was not answered in time; sending it again");
+                self.last_sent = None;
+                self.wanted.get_or_insert(in_flight.request.clone());
+                self.resent = Some(in_flight.request);
+            }
         }
         let request = self.wanted.take()?;
         let same_as_current = match &request {
@@ -182,23 +222,41 @@ impl Resizer {
         true
     }
 
-    /// The request went out; hold further requests until the server reactivates.
-    pub fn sent(&mut self, now: Instant, request: Request) {
-        self.last_sent = Some(request);
-        self.in_flight_until = Some(now + IN_FLIGHT_TIMEOUT);
+    /// The request went out, with the desktop at `current`; hold further requests until the
+    /// server answers.
+    pub fn sent(&mut self, now: Instant, request: Request, current: (u32, u32)) {
+        self.last_sent = Some(request.clone());
+        let until = now + IN_FLIGHT_TIMEOUT;
+        self.in_flight = Some(InFlight {
+            request,
+            from: current,
+            until,
+        });
+        // Looked at again when the wait ends, to send the request once more if it is unanswered.
+        self.due = Some(until);
         self.retrying_since = None;
     }
 
-    /// The server finished a reactivation; send any request that arrived meanwhile.
-    pub fn reactivated(&mut self, now: Instant) {
-        if self.in_flight_until.take().is_some()
-            && let Some(sent) = &self.last_sent
-        {
-            self.applied_scale = sent.scale();
-            self.applied_plan = match sent {
-                Request::Single(_) => None,
-                Request::Monitors(plan) => Some(plan.clone()),
-            };
+    /// The server reset graphics or finished a reactivation, leaving the desktop at `size`; send
+    /// any request that arrived meanwhile.
+    pub fn reactivated(&mut self, now: Instant, size: (u32, u32)) {
+        match self.in_flight.take() {
+            Some(in_flight) if in_flight.answered_by(size) => {
+                self.applied_scale = in_flight.request.scale();
+                self.applied_plan = match &in_flight.request {
+                    Request::Single(_) => None,
+                    Request::Monitors(plan) => Some(plan.clone()),
+                };
+                self.resent = None;
+            }
+            Some(in_flight) => {
+                tracing::debug!(
+                    ?size,
+                    "the desktop was reset at its old size; still waiting for the resize"
+                );
+                self.in_flight = Some(in_flight);
+            }
+            None => {}
         }
         if self.wanted.is_some() {
             self.due = Some(now + DEBOUNCE);
@@ -289,31 +347,74 @@ mod tests {
         r.request(t0, Request::single(1000, 700, 100));
         let t1 = t0 + DEBOUNCE;
         let first = r.take_due(t1, (800, 600)).unwrap();
-        r.sent(t1, first);
+        r.sent(t1, first, (800, 600));
         r.request(t1, Request::single(1200, 800, 100));
         assert_eq!(r.take_due(t1 + DEBOUNCE, (800, 600)), None);
         assert_eq!(r.deadline(), Some(t1 + IN_FLIGHT_TIMEOUT));
-        r.reactivated(t1 + Duration::from_secs(1));
+        r.reactivated(t1 + Duration::from_secs(1), (1000, 700));
         let t2 = t1 + Duration::from_secs(2);
         assert_eq!(size(&r.take_due(t2, (1000, 700)).unwrap()).width, 1200);
     }
 
     #[test]
-    fn does_not_resend_the_last_sent_request() {
+    fn an_unanswered_request_is_sent_once_more() {
         let t0 = Instant::now();
         let mut r = resizer();
         r.request(t0, Request::single(1000, 700, 100));
         let t1 = t0 + DEBOUNCE;
         let first = r.take_due(t1, (800, 600)).unwrap();
-        r.sent(t1, first);
-        // The server never answered; the same size again is not sent, a different one is.
-        let t2 = t1 + IN_FLIGHT_TIMEOUT + DEBOUNCE;
-        r.request(t2 - DEBOUNCE, Request::single(1000, 700, 100));
-        assert_eq!(r.take_due(t2, (800, 600)), None);
-        r.request(t2, Request::single(900, 700, 100));
+        r.sent(t1, first.clone(), (800, 600));
+        // The server never answered: the request goes out again when the wait ends.
+        let t2 = t1 + IN_FLIGHT_TIMEOUT;
+        assert_eq!(r.deadline(), Some(t2));
+        assert_eq!(r.take_due(t2, (800, 600)), Some(first.clone()));
+        r.sent(t2, first, (800, 600));
+        // Unanswered again: not a third time, and the same size from the UI is not sent either.
+        let t3 = t2 + IN_FLIGHT_TIMEOUT;
+        assert_eq!(r.take_due(t3, (800, 600)), None);
+        r.request(t3, Request::single(1000, 700, 100));
+        assert_eq!(r.take_due(t3 + DEBOUNCE, (800, 600)), None);
+        // A different size is.
+        r.request(t3, Request::single(900, 700, 100));
         assert_eq!(
-            size(&r.take_due(t2 + DEBOUNCE, (800, 600)).unwrap()).width,
+            size(&r.take_due(t3 + DEBOUNCE, (800, 600)).unwrap()).width,
             900
+        );
+    }
+
+    #[test]
+    fn a_reset_at_the_old_size_does_not_answer_a_resize() {
+        let t0 = Instant::now();
+        let mut r = resizer();
+        r.request(t0, Request::single(1000, 700, 100));
+        let t1 = t0 + DEBOUNCE;
+        let first = r.take_due(t1, (800, 600)).unwrap();
+        r.sent(t1, first, (800, 600));
+        r.request(t1, Request::single(1200, 800, 100));
+        // A reset unrelated to the request (after sign-in, say): still waiting.
+        r.reactivated(t1 + Duration::from_millis(100), (800, 600));
+        assert_eq!(r.take_due(t1 + Duration::from_secs(1), (800, 600)), None);
+        // The real answer lets the next request go.
+        r.reactivated(t1 + Duration::from_secs(2), (1000, 700));
+        let t2 = t1 + Duration::from_secs(3);
+        assert_eq!(size(&r.take_due(t2, (1000, 700)).unwrap()).width, 1200);
+    }
+
+    #[test]
+    fn a_size_the_server_chose_answers_a_resize() {
+        let t0 = Instant::now();
+        let mut r = resizer();
+        r.request(t0, Request::single(1000, 700, 100));
+        let t1 = t0 + DEBOUNCE;
+        let first = r.take_due(t1, (800, 600)).unwrap();
+        r.sent(t1, first, (800, 600));
+        r.reactivated(t1 + Duration::from_millis(100), (1024, 768));
+        // Answered: nothing is sent again when the wait would have ended, nor for the same size.
+        assert_eq!(r.take_due(t1 + IN_FLIGHT_TIMEOUT, (1024, 768)), None);
+        r.request(t1 + IN_FLIGHT_TIMEOUT, Request::single(1000, 700, 100));
+        assert_eq!(
+            r.take_due(t1 + IN_FLIGHT_TIMEOUT + DEBOUNCE, (1024, 768)),
+            None
         );
     }
 
@@ -325,8 +426,8 @@ mod tests {
         let t1 = t0 + DEBOUNCE;
         let req = r.take_due(t1, (800, 600)).unwrap();
         assert_eq!(size(&req).scale, 200, "same size, new scale is still sent");
-        r.sent(t1, req);
-        r.reactivated(t1);
+        r.sent(t1, req, (800, 600));
+        r.reactivated(t1, (800, 600));
         r.request(t1, Request::single(800, 600, 200));
         assert_eq!(r.take_due(t1 + DEBOUNCE, (800, 600)), None);
     }
@@ -405,9 +506,12 @@ mod tests {
         r.request(t0, monitors(&[1920, 1920]));
         let t1 = t0 + DEBOUNCE;
         let first = r.take_due(t1, (1920, 1080)).unwrap();
-        r.sent(t1, first);
-        // Unanswered, then the identical layout again: not resent.
-        let t2 = t1 + IN_FLIGHT_TIMEOUT + DEBOUNCE;
+        r.sent(t1, first.clone(), (1920, 1080));
+        // Unanswered twice, then the identical layout again: not resent.
+        let resend = t1 + IN_FLIGHT_TIMEOUT;
+        assert_eq!(r.take_due(resend, (1920, 1080)), Some(first.clone()));
+        r.sent(resend, first, (1920, 1080));
+        let t2 = resend + IN_FLIGHT_TIMEOUT + DEBOUNCE;
         r.request(t2 - DEBOUNCE, monitors(&[1920, 1920]));
         assert_eq!(r.take_due(t2, (1920, 1080)), None);
         // Same overall size but a different arrangement is sent.
@@ -422,12 +526,12 @@ mod tests {
         r.request(t0, monitors(&[1920, 1920]));
         let t1 = t0 + DEBOUNCE;
         let first = r.take_due(t1, (1920, 1080)).unwrap();
-        r.sent(t1, first.clone());
+        r.sent(t1, first.clone(), (1920, 1080));
         r.request(t1, monitors(&[1920, 1280]));
         assert_eq!(r.take_due(t1 + DEBOUNCE, (1920, 1080)), None);
         assert_eq!(r.deadline(), Some(t1 + IN_FLIGHT_TIMEOUT));
         assert_eq!(r.applied_plan(), None);
-        r.reactivated(t1 + Duration::from_secs(1));
+        r.reactivated(t1 + Duration::from_secs(1), (3840, 1080));
         let Request::Monitors(applied) = first else {
             panic!("expected monitors");
         };
@@ -449,8 +553,8 @@ mod tests {
         // Same total size as the current desktop, but the layout was multi-monitor: still sent.
         r.request(t0, Request::single(3840, 1080, 100));
         let req = r.take_due(t0 + DEBOUNCE, (3840, 1080)).unwrap();
-        r.sent(t0 + DEBOUNCE, req);
-        r.reactivated(t0 + DEBOUNCE);
+        r.sent(t0 + DEBOUNCE, req, (3840, 1080));
+        r.reactivated(t0 + DEBOUNCE, (3840, 1080));
         assert_eq!(r.applied_plan(), None);
     }
 
