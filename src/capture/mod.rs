@@ -99,34 +99,24 @@ pub struct Device {
 /// The devices present now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceList {
-    pub microphones: Vec<Device>,
-    pub cameras: Vec<Device>,
-    /// Node name of the system default microphone (`default.audio.source`), if known.
-    pub default_microphone: Option<String>,
-    /// Node name of the system default camera (`default.video.source`), else the first camera.
-    pub default_camera: Option<String>,
+    pub devices: PerKind<Vec<Device>>,
+    /// Node names of the default devices: the system's (`default.audio.source`,
+    /// `default.video.source`) if it is listed, else the first. `None` without devices.
+    pub defaults: PerKind<Option<String>>,
 }
 
 impl DeviceList {
     pub fn devices(&self, kind: DeviceKind) -> &[Device] {
-        match kind {
-            DeviceKind::Microphone => &self.microphones,
-            DeviceKind::Camera => &self.cameras,
-        }
+        &self.devices[kind]
     }
 
     /// The device `choice` designates now, if it is present.
     pub fn resolve(&self, kind: DeviceKind, choice: &DeviceChoice) -> Option<&Device> {
-        let devices = self.devices(kind);
         let id = match choice {
-            DeviceChoice::Default => match kind {
-                DeviceKind::Microphone => self.default_microphone.as_deref(),
-                DeviceKind::Camera => self.default_camera.as_deref(),
-            }
-            .or_else(|| devices.first().map(|device| device.id.as_str()))?,
+            DeviceChoice::Default => self.defaults[kind].as_deref()?,
             DeviceChoice::Device(id) => id.as_str(),
         };
-        devices.iter().find(|device| device.id == id)
+        self.devices(kind).iter().find(|device| device.id == id)
     }
 }
 
@@ -217,12 +207,12 @@ impl Shared {
                 return;
             }
             tracing::debug!(
-                microphones = list.microphones.len(),
-                cameras = list.cameras.len(),
+                microphones = list.devices(DeviceKind::Microphone).len(),
+                cameras = list.devices(DeviceKind::Camera).len(),
                 "device list changed"
             );
             let mut names = self.names.locked();
-            for kind in [DeviceKind::Microphone, DeviceKind::Camera] {
+            for kind in KINDS {
                 for device in list.devices(kind) {
                     names.insert((kind, device.id.clone()), device.name.clone());
                 }
@@ -391,11 +381,14 @@ impl Capture {
         on_audio: ByteSink,
         ended: EndSink,
     ) -> anyhow::Result<CaptureStream> {
-        let id =
-            self.start_microphone(target.map(str::to_owned), rate, channels, on_audio, ended)?;
-        Ok(CaptureStream {
+        self.open(|id, ready| thread::Command::OpenMicrophone {
             id,
-            capture: self.clone(),
+            target: target.map(str::to_owned),
+            rate,
+            channels,
+            on_audio,
+            ended,
+            ready,
         })
     }
 
@@ -414,10 +407,13 @@ impl Capture {
         sink: CameraSink,
         ended: EndSink,
     ) -> anyhow::Result<CaptureStream> {
-        let id = self.start_camera(device_id.to_owned(), format, sink, ended)?;
-        Ok(CaptureStream {
+        self.open(|id, ready| thread::Command::OpenCamera {
             id,
-            capture: self.clone(),
+            target: device_id.to_owned(),
+            format,
+            sink,
+            ended,
+            ready,
         })
     }
 

@@ -17,7 +17,6 @@ use ironrdp_rdpeudp::pdu::UdpVersion;
 use ironrdp_rdpeudp_tokio::{
     TunnelConfig, UdpTlsConfig, UdpTransport, UdpTransportConfig, connect_udp,
 };
-use tokio::sync::oneshot;
 
 use super::reconnect;
 
@@ -152,23 +151,17 @@ pub(super) async fn bootstrap(
 pub(super) struct PendingBootstrap {
     pub(super) request_id: u32,
     pub(super) protocol: RequestedProtocol,
-    pub(super) result: oneshot::Receiver<Result<UdpTransport, String>>,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<Result<UdpTransport, String>>,
 }
 
 impl PendingBootstrap {
     pub(super) fn spawn(request: MultitransportRequestPdu, config: BootstrapConfig) -> Self {
         let request_id = request.request_id;
         let protocol = request.requested_protocol;
-        let (tx, rx) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            let result = bootstrap(request, &config).await;
-            let _ = tx.send(result);
-        });
+        let task = tokio::spawn(async move { bootstrap(request, &config).await });
         Self {
             request_id,
             protocol,
-            result: rx,
             task,
         }
     }
@@ -194,10 +187,9 @@ pub(super) async fn wait_bootstrap(pending: &mut Option<PendingBootstrap>) -> Bo
     };
     let request_id = slot.request_id;
     let protocol = slot.protocol;
-    let result = match (&mut slot.result).await {
-        Ok(result) => result,
-        Err(_) => Err("the UDP bootstrap task stopped".to_owned()),
-    };
+    let result = (&mut slot.task)
+        .await
+        .unwrap_or_else(|_| Err("the UDP bootstrap task stopped".to_owned()));
     *pending = None;
     BootstrapDone {
         request_id,

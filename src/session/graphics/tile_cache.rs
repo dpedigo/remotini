@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::sync::LockExt;
+use crate::sync::{LockExt, spawn_thread};
 
 use ironrdp_egfx::cache::{
     CachedBitmap, MAX_CACHE_IMPORT_ENTRIES, MAX_CACHE_IMPORT_ENTRY_BYTES, PersistentCacheEntry,
@@ -225,12 +225,7 @@ static WAKE: Condvar = Condvar::new();
 fn start_expiry_thread() {
     static START: Once = Once::new();
     START.call_once(|| {
-        let result = std::thread::Builder::new()
-            .name("tile-cache-expiry".to_owned())
-            .spawn(expiry_loop);
-        if let Err(error) = result {
-            tracing::warn!(%error, "could not start the graphics cache expiry thread");
-        }
+        spawn_thread("tile-cache-expiry", expiry_loop);
     });
 }
 

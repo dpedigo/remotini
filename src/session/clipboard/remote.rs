@@ -343,7 +343,6 @@ struct ChunkKey {
 enum Chunk {
     Pending {
         stream_id: u32,
-        connection: u64,
         /// The reads waiting for this chunk.
         waiters: Vec<u64>,
     },
@@ -395,7 +394,6 @@ struct Target {
     generation: u64,
     index: i32,
     size: u64,
-    connection: u64,
     clip_data_id: Option<u32>,
 }
 
@@ -479,25 +477,12 @@ impl RemoteFiles {
         published
     }
 
-    /// A new connection's backend exists: the pending reads of earlier connections fail.
+    /// A new connection's backend exists: the pending reads fail. They are all of earlier
+    /// connections, since each has a number of its own.
     pub(super) fn connection_started(&self, connection: u64) {
         self.with_state(|state, done| {
             state.connection = connection;
-            let stale: Vec<u32> = state
-                .chunks
-                .values()
-                .filter_map(|chunk| match chunk {
-                    Chunk::Pending {
-                        stream_id,
-                        connection: owner,
-                        ..
-                    } if *owner != connection => Some(*stream_id),
-                    _ => None,
-                })
-                .collect();
-            for stream_id in stale {
-                state.retire(stream_id, None, done);
-            }
+            state.fail_pending(done);
         });
     }
 
@@ -505,10 +490,7 @@ impl RemoteFiles {
     pub(super) fn shutdown(&self) {
         self.with_state(|state, done| {
             state.closed = true;
-            let streams: Vec<u32> = state.streams.keys().copied().collect();
-            for stream_id in streams {
-                state.retire(stream_id, None, done);
-            }
+            state.fail_pending(done);
         });
     }
 
@@ -650,7 +632,6 @@ impl State {
             generation: generation.number,
             index,
             size,
-            connection: generation.connection,
             clip_data_id: generation.clip_data_id,
         })
     }
@@ -742,7 +723,7 @@ impl State {
             data_id: target.clip_data_id,
         };
         let outgoing = Outgoing::RequestFileContents {
-            connection: target.connection,
+            connection: self.connection,
             request,
         };
         if queue.send(outgoing).is_err() {
@@ -753,7 +734,6 @@ impl State {
             key,
             Chunk::Pending {
                 stream_id,
-                connection: target.connection,
                 waiters: waiter.into_iter().collect(),
             },
         );
@@ -798,6 +778,14 @@ impl State {
         );
         self.evict();
         true
+    }
+
+    /// Fails every read that waits for the remote.
+    fn fail_pending(&mut self, done: &mut Done) {
+        let streams: Vec<u32> = self.streams.keys().copied().collect();
+        for stream_id in streams {
+            self.retire(stream_id, None, done);
+        }
     }
 
     fn deliver(&mut self, read_id: u64, chunk: u64, data: &Arc<Vec<u8>>, done: &mut Done) {

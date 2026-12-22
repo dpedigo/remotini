@@ -1,7 +1,6 @@
 //! Sending the desktop layouts the UI asked for to the server over Display Control. When each one is
 //! due is up to [`Resizer`](crate::session::resize::Resizer).
 
-use ironrdp::dvc::pdu::SoftSyncTunnelType;
 use tokio::time::Instant;
 
 use super::Session;
@@ -31,24 +30,11 @@ impl Session<'_> {
                 };
                 match prepared {
                     Some(Ok(batch)) => {
-                        if self.stage.dvc_tunnel_for_channel(batch.channel_id())
-                            == Some(SoftSyncTunnelType::RELIABLE_UDP)
-                        {
-                            tracing::debug!(?request, "requesting a new desktop layout over UDP");
-                            self.send_udp_messages(batch.into_messages()).await?;
-                        } else {
-                            let bytes = match self.stage.encode_dvc_messages(batch.into_messages())
-                            {
-                                Ok(bytes) => bytes,
-                                Err(error) => {
-                                    tracing::warn!(%error, "could not encode the resize request; dropping it");
-                                    return Ok(());
-                                }
-                            };
-                            tracing::debug!(?request, "requesting a new desktop layout");
-                            self.write(&bytes).await?;
+                        tracing::debug!(?request, "requesting a new desktop layout");
+                        let channel_id = batch.channel_id();
+                        if self.send_dvc(channel_id, batch.into_messages()).await? {
+                            self.resizer.sent(now, request, self.desktop.size);
                         }
-                        self.resizer.sent(now, request, self.desktop.size);
                     }
                     Some(Err(error)) => {
                         tracing::warn!(%error, "could not encode the resize request; dropping it");

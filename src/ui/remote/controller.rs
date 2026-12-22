@@ -59,11 +59,8 @@ pub fn open(
     let initial_monitors = params.monitors.clone();
     let login_screen = matches!(params.authentication, Authentication::LoginScreen);
     let capture = PerKind::new(|kind| {
-        let device = match kind {
-            DeviceKind::Microphone => &params.microphone,
-            DeviceKind::Camera => &params.camera,
-        };
-        RefCell::new(device.clone().map(|device| CaptureState::new(kind, device)))
+        let device = params.capture[kind].clone();
+        RefCell::new(device.map(|device| CaptureState::new(kind, device)))
     });
     let offer = PerKind::new(|kind| capture[kind].borrow().is_some());
     let (handle, events) = session::start(params)?;

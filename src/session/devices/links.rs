@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironrdp::dvc::DrdynvcClient;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::camera::{Camera, CameraLink};
@@ -26,7 +27,7 @@ pub(in crate::session) struct Links {
     /// Woken when the devices should be looked at again: a camera's formats were read, Windows
     /// stopped the camera, or a stopped stream is to be opened again (see
     /// [`Self::recheck_deadline`]).
-    pub(in crate::session) recheck: Option<Arc<tokio::sync::Notify>>,
+    pub(in crate::session) recheck: Arc<Notify>,
     /// When to try subscribing to device changes again, while that failed (PipeWire not running).
     resubscribe_at: Instant,
 }
@@ -35,11 +36,13 @@ pub(in crate::session) struct Links {
 const RESUBSCRIBE_AFTER: Duration = Duration::from_secs(5);
 
 impl Links {
-    /// Registers the microphone and camera channels that are offered on `drdynvc`.
+    /// Registers the microphone and camera channels that are offered on `drdynvc`. `recheck` is
+    /// the one both devices were made with.
     pub(in crate::session) fn register(
         mut drdynvc: DrdynvcClient,
         microphone: Option<&Microphone>,
         camera: Option<&Camera>,
+        recheck: Arc<Notify>,
     ) -> (DrdynvcClient, Self) {
         let (uplink, receiver) = Uplink::new();
         if let Some(microphone) = microphone {
@@ -49,19 +52,18 @@ impl Links {
         if let Some(camera) = &camera {
             drdynvc = camera.register(drdynvc);
         }
-        (drdynvc, Self::new(receiver, microphone.cloned(), camera))
+        (
+            drdynvc,
+            Self::new(receiver, microphone.cloned(), camera, recheck),
+        )
     }
 
     fn new(
         uplink: UplinkReceiver,
         microphone: Option<Microphone>,
         camera: Option<CameraLink>,
+        recheck: Arc<Notify>,
     ) -> Self {
-        // Both devices share one.
-        let recheck = camera
-            .as_ref()
-            .map(CameraLink::recheck)
-            .or_else(|| microphone.as_ref().map(Microphone::recheck));
         let mut links = Self {
             uplink,
             microphone,
@@ -152,7 +154,7 @@ mod tests {
         let (_, receiver) = Uplink::new();
         let microphone = offered.then(|| Microphone::new(events, Arc::default()));
         // `new` asks PipeWire; the tests set the subscription themselves.
-        let mut links = Links::new(receiver, microphone, None);
+        let mut links = Links::new(receiver, microphone, None, Arc::default());
         links.devices_changed = None;
         links
     }

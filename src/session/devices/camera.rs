@@ -21,7 +21,7 @@
 mod properties;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::LockExt;
 use std::sync::{Arc, Mutex};
@@ -55,8 +55,6 @@ use crate::session::{DeviceKind, SessionEvent};
 const STREAM_INDEX: u8 = 0;
 /// Most media types offered to the server.
 const MAX_MEDIA_TYPES: usize = 32;
-/// Most frame rates offered for one format and size.
-const RATES_PER_SIZE: usize = 2;
 /// Uncompressed frames are large (a 1280x720 YUY2 frame is 1.8 MB). Beyond this many pixels they are
 /// only offered when the camera has no MJPEG at all.
 const RAW_PIXELS_WITH_MJPEG: u32 = 640 * 480;
@@ -75,9 +73,8 @@ pub(in crate::session) struct Camera {
 struct Inner {
     reporter: ActivityReporter,
     status: Mutex<Status>,
-    /// Numbers the device channels, which must be unique for the whole session.
-    next_channel: AtomicU32,
-    /// Numbers the redirected devices, to tell their reports apart.
+    /// Numbers the redirected devices, to tell their reports apart and to name their channels
+    /// uniquely for the whole session.
     next_generation: AtomicU64,
     /// The formats each camera offered, by device id. A camera is advertised only once its formats
     /// are here, so the server's questions never wait for the device.
@@ -121,7 +118,6 @@ impl Camera {
             inner: Arc::new(Inner {
                 reporter: ActivityReporter::new(DeviceKind::Camera, events),
                 status: Mutex::new(Status::default()),
-                next_channel: AtomicU32::new(0),
                 next_generation: AtomicU64::new(1),
                 formats: Mutex::new(HashMap::new()),
                 fetches: Mutex::new(HashMap::new()),
@@ -414,12 +410,6 @@ pub(in crate::session) struct CameraLink {
 }
 
 impl CameraLink {
-    /// Woken whenever the camera should be looked at again; the loop then calls
-    /// [`Self::reconcile`].
-    pub(in crate::session) fn recheck(&self) -> Arc<Notify> {
-        Arc::clone(&self.camera.inner.recheck)
-    }
-
     /// When the session loop should call [`Self::reconcile`] again: to read the camera's formats
     /// again, or to open a camera whose stream stopped.
     pub(in crate::session) fn recheck_at(&self) -> Option<Instant> {
@@ -566,23 +556,18 @@ impl CameraLink {
         wish: &CaptureWish,
         stage: &mut ActiveStage,
     ) -> Result<(Current, Vec<SvcMessage>), String> {
-        let number = self
+        let generation = self
             .camera
             .inner
-            .next_channel
+            .next_generation
             .fetch_add(1, Ordering::Relaxed);
-        let channel_name = format!("RDCamera_Device_{number}");
+        let channel_name = format!("RDCamera_Device_{generation}");
         let descriptor = DeviceDescriptor::new(device.name.clone(), channel_name.clone())
             .map_err(|error| format!("Could not describe {}: {error}", device.name))?;
         let redirected = self
             .session
             .select_device(descriptor)
             .map_err(|error| format!("Could not select {}: {error}", device.name))?;
-        let generation = self
-            .camera
-            .inner
-            .next_generation
-            .fetch_add(1, Ordering::Relaxed);
         let gate = Arc::new(Gate {
             camera: self.camera.clone(),
             generation,
@@ -724,38 +709,23 @@ fn offered_types(formats: &[CameraFormat]) -> Vec<Offered> {
         list.sort_by_key(|o| (pixels(&o.format), format_rank(o.format.pixel)));
         list.truncate(4);
     }
-    list = limit_rates(list);
+    list = limit_rates(&list);
     list.truncate(MAX_MEDIA_TYPES);
     list
 }
 
-/// Keeps at most [`RATES_PER_SIZE`] frame rates for each format and size: the best at 30 or below,
+/// Keeps at most two frame rates for each format and size: the best at 30 or below,
 /// then the best above, in that order, so the first is the better default for Windows apps.
 /// `list` is sorted, fastest first within a size.
-fn limit_rates(list: Vec<Offered>) -> Vec<Offered> {
-    let mut kept: Vec<Offered> = Vec::with_capacity(list.len());
-    let mut group: Vec<Offered> = Vec::new();
-    let flush = |group: &mut Vec<Offered>, kept: &mut Vec<Offered>| {
-        let at_most_30 = group.iter().find(|o| fps(&o.format) <= 30).copied();
-        let above = group.iter().find(|o| fps(&o.format) > 30).copied();
-        let mut chosen: Vec<Offered> = at_most_30.into_iter().chain(above).collect();
-        chosen.truncate(RATES_PER_SIZE);
-        kept.extend(chosen);
-        group.clear();
-    };
-    for offered in list {
-        let same_size = group.first().is_some_and(|first| {
-            first.format.pixel == offered.format.pixel
-                && first.format.width == offered.format.width
-                && first.format.height == offered.format.height
-        });
-        if !same_size {
-            flush(&mut group, &mut kept);
-        }
-        group.push(offered);
-    }
-    flush(&mut group, &mut kept);
-    kept
+fn limit_rates(list: &[Offered]) -> Vec<Offered> {
+    let size = |o: &Offered| (o.format.pixel, o.format.width, o.format.height);
+    list.chunk_by(|a, b| size(a) == size(b))
+        .flat_map(|rates| {
+            let at_most_30 = rates.iter().find(|o| fps(&o.format) <= 30);
+            let above = rates.iter().find(|o| fps(&o.format) > 30);
+            at_most_30.into_iter().chain(above).copied()
+        })
+        .collect()
 }
 
 /// Which of `list` is the current media type: the best size up to 720p at a usable rate in the

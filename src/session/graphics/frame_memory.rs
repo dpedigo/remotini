@@ -16,7 +16,9 @@
 //! `REMOTINI_FRAME_BUFFERS` (`auto`, `udmabuf`, `gbm`, `memory`) overrides the choice.
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -48,17 +50,18 @@ impl BufferKind {
 }
 
 /// The allocator for a session's frame buffers.
-pub struct FrameMemory {
-    kind: BufferKind,
-    udmabuf: Option<OwnedFd>,
-    gbm: Option<Arc<Gbm>>,
+pub struct FrameMemory(Allocator);
+
+enum Allocator {
+    Heap,
+    /// The open `/dev/udmabuf`.
+    Udmabuf(OwnedFd),
+    Gbm(Arc<Gbm>),
 }
 
 impl std::fmt::Debug for FrameMemory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FrameMemory")
-            .field("kind", &self.kind)
-            .finish_non_exhaustive()
+        f.debug_tuple("FrameMemory").field(&self.kind()).finish()
     }
 }
 
@@ -70,11 +73,7 @@ impl Default for FrameMemory {
 
 impl FrameMemory {
     pub fn heap() -> Self {
-        Self {
-            kind: BufferKind::Heap,
-            udmabuf: None,
-            gbm: None,
-        }
+        Self(Allocator::Heap)
     }
 
     /// Picks the allocator: `REMOTINI_FRAME_BUFFERS` if set, else udmabuf, then GBM, then heap
@@ -95,8 +94,8 @@ impl FrameMemory {
             }
             return Self::heap();
         }
-        let udmabuf = || open_udmabuf().map(Self::with_udmabuf);
-        let gbm = |any: bool| Gbm::open(any).map(Self::with_gbm);
+        let udmabuf = || open_udmabuf().map(|device| Self(Allocator::Udmabuf(device)));
+        let gbm = |any: bool| Gbm::open(any).map(|gbm| Self(Allocator::Gbm(Arc::new(gbm))));
         let chosen = match wanted.as_str() {
             "udmabuf" => udmabuf(),
             "gbm" => gbm(true),
@@ -115,45 +114,25 @@ impl FrameMemory {
         })
     }
 
-    fn with_udmabuf(device: OwnedFd) -> Self {
-        Self {
-            kind: BufferKind::Udmabuf,
-            udmabuf: Some(device),
-            gbm: None,
-        }
-    }
-
-    fn with_gbm(gbm: Gbm) -> Self {
-        Self {
-            kind: BufferKind::Gbm,
-            udmabuf: None,
-            gbm: Some(Arc::new(gbm)),
-        }
-    }
-
     pub fn kind(&self) -> BufferKind {
-        self.kind
+        match self.0 {
+            Allocator::Heap => BufferKind::Heap,
+            Allocator::Udmabuf(_) => BufferKind::Udmabuf,
+            Allocator::Gbm(_) => BufferKind::Gbm,
+        }
     }
 
     /// A buffer for a `width` x `height` frame. If the allocator fails, it logs why, falls back to
     /// heap memory for this and every later buffer, and returns a heap buffer.
     pub(super) fn allocate(&mut self, width: u32, height: u32) -> Storage {
-        let result = match self.kind {
-            BufferKind::Heap => return Storage::heap(width, height),
-            BufferKind::Udmabuf => self
-                .udmabuf
-                .as_ref()
-                .ok_or_else(|| "no udmabuf device".to_owned())
-                .and_then(|device| Storage::udmabuf(device.as_fd(), width, height)),
-            BufferKind::Gbm => self
-                .gbm
-                .as_ref()
-                .ok_or_else(|| "no GBM device".to_owned())
-                .and_then(|gbm| Storage::gbm(gbm, width, height)),
+        let result = match &self.0 {
+            Allocator::Heap => return Storage::heap(width, height),
+            Allocator::Udmabuf(device) => Storage::udmabuf(device.as_fd(), width, height),
+            Allocator::Gbm(gbm) => Storage::gbm(gbm, width, height),
         };
         result.unwrap_or_else(|reason| {
             tracing::warn!(
-                buffers = self.kind.name(),
+                buffers = self.kind().name(),
                 %reason,
                 "allocating a frame buffer failed; frames use ordinary memory"
             );
@@ -191,13 +170,11 @@ struct Mapped {
     map_len: usize,
     dmabuf: OwnedFd,
     offset: u32,
-    modifier: u64,
-    kind: BufferKind,
     /// Keeps the memory behind the dmabuf alive; dropped after the unmap.
-    _owner: Owner,
+    owner: Owner,
 }
 
-/// Holds what backs the memory; only dropping it matters.
+/// Holds what backs the memory; besides telling the kind, only dropping it matters.
 enum Owner {
     Memfd { _memfd: OwnedFd },
     Gbm { _bo: GbmBo },
@@ -277,9 +254,7 @@ impl Storage {
                 map_len: len,
                 dmabuf,
                 offset: 0,
-                modifier: LINEAR,
-                kind: BufferKind::Udmabuf,
-                _owner: Owner::Memfd { _memfd: memfd },
+                owner: Owner::Memfd { _memfd: memfd },
             }),
             stride,
             height,
@@ -297,9 +272,7 @@ impl Storage {
                 map_len,
                 dmabuf,
                 offset,
-                modifier: LINEAR,
-                kind: BufferKind::Gbm,
-                _owner: Owner::Gbm { _bo: bo },
+                owner: Owner::Gbm { _bo: bo },
             }),
             stride: stride as usize,
             height,
@@ -309,7 +282,10 @@ impl Storage {
     pub(super) fn kind(&self) -> BufferKind {
         match &self.inner {
             Inner::Heap(_) => BufferKind::Heap,
-            Inner::Mapped(mapped) => mapped.kind,
+            Inner::Mapped(mapped) => match mapped.owner {
+                Owner::Memfd { .. } => BufferKind::Udmabuf,
+                Owner::Gbm { .. } => BufferKind::Gbm,
+            },
         }
     }
 
@@ -331,7 +307,7 @@ impl Storage {
             Inner::Mapped(mapped) => Some(DmabufPlane {
                 fd: mapped.dmabuf.as_fd(),
                 fourcc: XB24,
-                modifier: mapped.modifier,
+                modifier: LINEAR,
                 offset: mapped.offset,
                 stride: self.stride as u32,
             }),
@@ -386,21 +362,16 @@ fn page_size() -> usize {
 }
 
 fn open_udmabuf() -> Result<OwnedFd, String> {
-    open_rw(c"/dev/udmabuf")
+    open_rw(Path::new("/dev/udmabuf"))
 }
 
-fn open_rw(path: &std::ffi::CStr) -> Result<OwnedFd, String> {
-    // SAFETY: plain open(2) of a NUL-terminated path.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(format!(
-            "{}: {}",
-            path.to_string_lossy(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: open returned a new descriptor that nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+fn open_rw(path: &Path) -> Result<OwnedFd, String> {
+    File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(OwnedFd::from)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A sealed-against-shrinking memfd of `len` bytes, as udmabuf requires.
@@ -416,21 +387,18 @@ fn memfd(len: usize) -> Result<OwnedFd, String> {
         return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
     }
     // SAFETY: memfd_create returned a new descriptor that nothing else owns.
-    let memfd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let size = libc::off_t::try_from(len).map_err(|_| "frame too large".to_owned())?;
-    // SAFETY: plain syscalls on a descriptor we own.
-    unsafe {
-        if libc::ftruncate(memfd.as_raw_fd(), size) != 0 {
-            return Err(format!("ftruncate: {}", std::io::Error::last_os_error()));
-        }
-        if libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) != 0 {
-            return Err(format!(
-                "sealing the memfd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+    let memfd = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    memfd
+        .set_len(len as u64)
+        .map_err(|e| format!("ftruncate: {e}"))?;
+    // SAFETY: plain fcntl on a descriptor we own.
+    if unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } != 0 {
+        return Err(format!(
+            "sealing the memfd: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    Ok(memfd)
+    Ok(memfd.into())
 }
 
 fn map_shared(fd: BorrowedFd<'_>, len: usize) -> Result<NonNull<u8>, String> {
@@ -542,9 +510,7 @@ impl Gbm {
                 );
             }
         };
-        let path = std::ffi::CString::new(node.as_os_str().as_encoded_bytes())
-            .map_err(|_| "bad render node path".to_owned())?;
-        let fd = open_rw(&path)?;
+        let fd = open_rw(node)?;
         let api = GbmApi::load()?;
         // SAFETY: `fd` is an open DRM render node.
         let device = unsafe { (api.create_device)(fd.as_raw_fd()) };

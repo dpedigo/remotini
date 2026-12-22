@@ -1,11 +1,10 @@
-//! Keeping the microphone and camera of one connection in line with what the UI asked for, and
-//! writing their channels' data. The links themselves are in [`devices::links`].
+//! Keeping the microphone and camera of one connection in line with what the UI asked for. The
+//! links themselves are in [`devices::links`].
 //!
 //! [`devices::links`]: crate::session::devices::links
 
-use ironrdp::core::decode;
-use ironrdp::dvc::pdu::{DrdynvcClientPdu, SoftSyncTunnelType};
 use ironrdp::svc::SvcMessage;
+use ironrdp_rdpecam::EnumerationClient;
 use tokio::time::Instant;
 
 use super::Session;
@@ -24,77 +23,24 @@ impl Session<'_> {
             return Ok(());
         };
         let messages = camera.reconcile(self.desired.capture(DeviceKind::Camera), &mut self.stage);
-        self.send_uplink(messages).await
+        // Without an open enumeration channel there is nothing to send.
+        let Some(enumeration) = self.stage.get_dvc_mut::<EnumerationClient>() else {
+            return Ok(());
+        };
+        let channel_id = enumeration.channel_id();
+        self.send_uplink(channel_id, messages).await
     }
 
-    /// Writes messages for a dynamic channel. Dropped while disconnecting.
-    pub(super) async fn send_uplink(&mut self, messages: Vec<SvcMessage>) -> anyhow::Result<()> {
-        if messages.is_empty() || self.closing.is_some() {
-            return Ok(());
-        }
-        if !self.stage.reliable_udp_dvc_tunnel_in_use() {
-            return self.write_uplink_tcp(messages).await;
-        }
-        let mut tcp = Vec::new();
-        for message in messages {
-            let payload = match message.encode_unframed_pdu() {
-                Ok(payload) => payload,
-                Err(error) => {
-                    tracing::warn!(%error, "dropping microphone or camera data that could not be encoded");
-                    continue;
-                }
-            };
-            let tunneled = dvc_channel(&payload).is_some_and(|channel| {
-                self.stage.dvc_tunnel_for_channel(channel) == Some(SoftSyncTunnelType::RELIABLE_UDP)
-            });
-            if tunneled {
-                if !tcp.is_empty() {
-                    let tcp = std::mem::take(&mut tcp);
-                    self.write_uplink_tcp(tcp).await?;
-                }
-                self.send_udp(payload).await?;
-            } else {
-                tcp.push(message);
-            }
-        }
-        if !tcp.is_empty() {
-            self.write_uplink_tcp(tcp).await?;
+    /// Writes what the microphone or camera sends on dynamic channel `channel_id`. Dropped while
+    /// disconnecting.
+    pub(super) async fn send_uplink(
+        &mut self,
+        channel_id: u32,
+        messages: Vec<SvcMessage>,
+    ) -> anyhow::Result<()> {
+        if !messages.is_empty() && self.closing.is_none() {
+            self.send_dvc(channel_id, messages).await?;
         }
         Ok(())
-    }
-
-    async fn write_uplink_tcp(&mut self, messages: Vec<SvcMessage>) -> anyhow::Result<()> {
-        match self.stage.encode_dvc_messages(messages) {
-            Ok(bytes) => self.write(&bytes).await,
-            Err(error) => {
-                tracing::warn!(%error, "dropping microphone or camera data that could not be encoded");
-                Ok(())
-            }
-        }
-    }
-}
-
-/// The dynamic channel an encoded message is addressed to, when it is a DVC data PDU.
-fn dvc_channel(payload: &[u8]) -> Option<u32> {
-    match decode::<DrdynvcClientPdu>(payload).ok()? {
-        DrdynvcClientPdu::Data(data) => Some(data.channel_id()),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ironrdp::dvc::pdu::DrdynvcDataPdu;
-
-    #[test]
-    fn finds_the_dvc_channel_of_a_data_message() {
-        let message = SvcMessage::from(DrdynvcDataPdu::Data(ironrdp::dvc::pdu::DataPdu::new(
-            7,
-            vec![1, 2, 3],
-        )));
-        let payload = message.encode_unframed_pdu().unwrap();
-        assert_eq!(dvc_channel(&payload), Some(7));
-        assert_eq!(dvc_channel(&[0u8; 4]), None);
     }
 }

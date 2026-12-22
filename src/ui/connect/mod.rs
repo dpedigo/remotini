@@ -268,38 +268,27 @@ impl ConnectWindow {
             self,
             move |_| this.leave_form()
         ));
-        let save_shortcut = gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>s"),
-            Some(gtk::CallbackAction::new(glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    this.save_if_possible();
-                    glib::Propagation::Stop
-                }
-            ))),
-        );
-        // The page can't be popped by NavigationView's own Escape and Alt+Left, so these go
-        // through `leave_form` too.
-        let back_shortcut = gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("Escape|<Alt>Left"),
-            Some(gtk::CallbackAction::new(glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                #[upgrade_or]
-                glib::Propagation::Proceed,
-                move |_, _| {
-                    this.leave_form();
-                    glib::Propagation::Stop
-                }
-            ))),
-        );
+        let shortcut = |trigger: &str, run: fn(&Rc<Self>)| {
+            gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string(trigger),
+                Some(gtk::CallbackAction::new(glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    #[upgrade_or]
+                    glib::Propagation::Proceed,
+                    move |_, _| {
+                        run(&this);
+                        glib::Propagation::Stop
+                    }
+                ))),
+            )
+        };
         let controller = gtk::ShortcutController::new();
         controller.set_scope(gtk::ShortcutScope::Managed);
-        controller.add_shortcut(save_shortcut);
-        controller.add_shortcut(back_shortcut);
+        controller.add_shortcut(shortcut("<Control>s", Self::save_if_possible));
+        // The page can't be popped by NavigationView's own Escape and Alt+Left, so these go
+        // through `leave_form` too.
+        controller.add_shortcut(shortcut("Escape|<Alt>Left", Self::leave_form));
         self.form_page.add_controller(controller);
 
         self.general.delete.connect_clicked(glib::clone!(

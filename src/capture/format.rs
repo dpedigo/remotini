@@ -39,8 +39,12 @@ const COMMON_RATES: [u32; 8] = [60, 30, 25, 24, 20, 15, 10, 5];
 /// The values a pod property allows.
 enum Allowed<T> {
     List(Vec<T>),
-    Range { default: T, min: T, max: T },
-    Step { default: T, min: T, max: T, step: T },
+    Range {
+        default: T,
+        min: T,
+        max: T,
+        step: Option<T>,
+    },
 }
 
 fn allowed_choice<T: CanonicalFixedSizedPod + Clone>(choice: &Choice<T>) -> Option<Allowed<T>> {
@@ -59,17 +63,18 @@ fn allowed_choice<T: CanonicalFixedSizedPod + Clone>(choice: &Choice<T>) -> Opti
             default: default.clone(),
             min: min.clone(),
             max: max.clone(),
+            step: None,
         },
         ChoiceEnum::Step {
             default,
             min,
             max,
             step,
-        } => Allowed::Step {
+        } => Allowed::Range {
             default: default.clone(),
             min: min.clone(),
             max: max.clone(),
-            step: step.clone(),
+            step: Some(step.clone()),
         },
         ChoiceEnum::Flags { .. } => return None,
     })
@@ -103,23 +108,13 @@ fn expand_sizes(allowed: Allowed<Rectangle>) -> Vec<(u32, u32)> {
     let dims = |size: Rectangle| (size.width, size.height);
     let mut sizes: Vec<(u32, u32)> = match allowed {
         Allowed::List(list) => list.into_iter().map(dims).collect(),
-        Allowed::Range { default, min, max } => {
-            let (min, max) = (dims(min), dims(max));
-            let mut sizes: Vec<_> = COMMON_SIZES
-                .into_iter()
-                .filter(|&(w, h)| w >= min.0 && w <= max.0 && h >= min.1 && h <= max.1)
-                .collect();
-            sizes.push(dims(default));
-            sizes.push(max);
-            sizes
-        }
-        Allowed::Step {
+        Allowed::Range {
             default,
             min,
             max,
             step,
         } => {
-            let (min, max, step) = (dims(min), dims(max), dims(step));
+            let (min, max, step) = (dims(min), dims(max), step.map_or((0, 0), dims));
             let on_step =
                 |value: u32, min: u32, step: u32| step == 0 || (value - min).is_multiple_of(step);
             let mut sizes: Vec<_> = COMMON_SIZES
@@ -151,8 +146,7 @@ fn expand_rates(allowed: Allowed<Fraction>) -> Vec<(u32, u32)> {
     let pair = |rate: Fraction| (rate.num, rate.denom);
     let mut rates: Vec<(u32, u32)> = match allowed {
         Allowed::List(list) => list.into_iter().map(pair).collect(),
-        Allowed::Range { default, min, max }
-        | Allowed::Step {
+        Allowed::Range {
             default, min, max, ..
         } => {
             let mut rates: Vec<_> = COMMON_RATES

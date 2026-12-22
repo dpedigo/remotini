@@ -156,13 +156,12 @@ mod tests {
     use crate::capture::Device;
 
     fn devices() -> DeviceList {
-        DeviceList {
-            microphones: vec![Device {
-                id: "usb-mic".into(),
-                name: "USB Mic".into(),
-            }],
-            ..DeviceList::default()
-        }
+        let mut list = DeviceList::default();
+        list.devices[DeviceKind::Microphone].push(Device {
+            id: "usb-mic".into(),
+            name: "USB Mic".into(),
+        });
+        list
     }
 
     #[test]

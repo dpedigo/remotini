@@ -11,7 +11,7 @@ use gtk::gio;
 use crate::capture::{DeviceChoice, DeviceKind};
 use crate::session::CaptureActivity;
 use crate::ui::devices::{current_devices, entries, watch_devices};
-use crate::ui::widgets::activatable_row;
+use crate::ui::widgets::{activatable_row, boxed_list};
 
 /// Where the "a remote app wants your ..." notification stands.
 #[derive(Debug, Clone, Default)]
@@ -207,16 +207,10 @@ impl CaptureControls {
             .unwrap_or_else(|| button.clone().upcast());
         toggle.update_property(&[gtk::accessible::Property::Label(kind.title())]);
         let switch = adw::SwitchRow::builder().title(kind.title()).build();
-        let switch_list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
+        let switch_list = boxed_list();
         switch_list.append(&switch);
-        let list = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .margin_top(12)
-            .build();
+        let list = boxed_list();
+        list.set_margin_top(12);
         switch
             .bind_property("active", &list, "sensitive")
             .sync_create()

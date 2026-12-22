@@ -36,12 +36,17 @@ pub fn entry_alert(
         dialog,
         move |entry| dialog.set_response_enabled(confirm, valid(&entry.text()))
     ));
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build();
+    let list = boxed_list();
     list.append(entry);
     (dialog, list)
+}
+
+/// An empty list in the style of a preferences group.
+pub fn boxed_list() -> gtk::ListBox {
+    gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build()
 }
 
 /// A row that `button` activates: clicking anywhere on the row presses it. The caller adds

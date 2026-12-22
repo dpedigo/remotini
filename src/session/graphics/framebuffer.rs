@@ -50,6 +50,13 @@ impl Rect {
     fn area(&self) -> usize {
         self.width as usize * self.height as usize
     }
+
+    fn contains(&self, other: &Self) -> bool {
+        self.x <= other.x
+            && self.y <= other.y
+            && other.x + other.width <= self.x + self.width
+            && other.y + other.height <= self.y + self.height
+    }
 }
 
 /// What changed since the UI last took an update.
@@ -151,29 +158,45 @@ impl FrameState {
         !std::mem::replace(&mut self.notify_pending, true)
     }
 
+    /// The rectangles changed after take `since`, and their size in bytes. A rectangle inside a
+    /// newer one is left out: a region that repaints in every take is listed once. `None` when the
+    /// history does not reach back that far or the rectangles add up to half the frame.
+    fn missed(&self, since: u64) -> Option<(Vec<Rect>, usize)> {
+        let (oldest, _) = self.history.front()?;
+        if since == 0 || *oldest > since + 1 {
+            return None;
+        }
+        let mut missed: Vec<Rect> = Vec::new();
+        let mut bytes = 0;
+        let newest_first = self.history.iter().rev();
+        for rect in newest_first
+            .take_while(|(take, _)| *take > since)
+            .flat_map(|(_, rects)| rects)
+        {
+            // Only so many are compared, to bound the search when small rectangles pile up.
+            if missed.iter().take(DAMAGE_LIMIT).any(|m| m.contains(rect)) {
+                continue;
+            }
+            bytes += rect.area() * BYTES_PER_PIXEL;
+            if bytes >= self.pixels.len() / 2 {
+                return None;
+            }
+            missed.push(*rect);
+        }
+        Some((missed, bytes))
+    }
+
     /// Brings `buffer` up to the current frame by copying what changed since its take, or the whole
     /// frame when it was never written, the history does not reach back that far, or that is no
     /// more work.
     fn refresh(&self, buffer: &mut Buffer, current_take: u64) -> TakeCost {
         let len = self.pixels.len();
-        let since = buffer.take;
-        let reachable = since > 0
-            && self
-                .history
-                .front()
-                .is_some_and(|(oldest, _)| *oldest <= since + 1);
-        let missed = || {
-            self.history
-                .iter()
-                .filter(|(take, _)| *take > since)
-                .flat_map(|(_, rects)| rects)
-        };
-        let damaged_bytes: usize = missed().map(|r| r.area() * BYTES_PER_PIXEL).sum();
+        let missed = self.missed(buffer.take);
         buffer.generation = self.generation;
         buffer.take = current_take;
         let source_stride = self.width as usize * BYTES_PER_PIXEL;
         let target_stride = buffer.storage.stride();
-        if !reachable || damaged_bytes >= len / 2 {
+        let Some((missed, bytes)) = missed else {
             buffer.storage.write(|target| {
                 if target_stride == source_stride {
                     target[..len].copy_from_slice(&self.pixels);
@@ -188,9 +211,9 @@ impl FrameState {
                 bytes: len,
                 full: true,
             };
-        }
+        };
         buffer.storage.write(|target| {
-            for rect in missed() {
+            for rect in &missed {
                 let row_bytes = rect.width as usize * BYTES_PER_PIXEL;
                 let x = rect.x as usize * BYTES_PER_PIXEL;
                 for row in rect.y as usize..(rect.y + rect.height) as usize {
@@ -201,10 +224,7 @@ impl FrameState {
                 }
             }
         });
-        TakeCost {
-            bytes: damaged_bytes,
-            full: false,
-        }
+        TakeCost { bytes, full: false }
     }
 }
 
@@ -588,6 +608,32 @@ mod tests {
             }
         );
         assert_eq!(at(buffer.storage.heap_bytes(), 1, 1), 99);
+    }
+
+    #[test]
+    fn a_region_that_repaints_every_take_is_copied_once() {
+        let frame = SharedFrame::default();
+        frame.replace_pixels(4, 4, &filled(4, 4, 1));
+        let first = frame.take_update(None).unwrap();
+        let generation = first.generation;
+        // A quarter of the frame or more: counted twice, it would force a full copy.
+        let region = rect(0, 0, 3, 2);
+        frame.update_pixels(&filled(4, 4, 2), 16, (4, 4), &[region, rect(1, 1, 1, 1)]);
+        let second = frame.take_update(Some(generation)).unwrap();
+        drop(first);
+
+        frame.update_pixels(&filled(4, 4, 3), 16, (4, 4), &[region]);
+        let third = frame.take_update(Some(generation)).unwrap();
+        assert_eq!(
+            third.cost,
+            TakeCost {
+                bytes: region.area() * BYTES_PER_PIXEL,
+                full: false
+            }
+        );
+        assert_eq!(pixel(&third.pixels, 4, 1, 1), 3);
+        assert_eq!(pixel(&third.pixels, 4, 3, 3), 1);
+        drop(second);
     }
 
     #[test]

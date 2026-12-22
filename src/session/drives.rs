@@ -30,7 +30,7 @@ use ironrdp::svc::SvcMessage;
 use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
 use tokio::sync::Notify;
 
-use crate::sync::LockExt as _;
+use crate::sync::{LockExt as _, spawn_thread};
 
 /// A local directory offered to the remote computer as a drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,28 +111,21 @@ async fn existing_with(
         .map(|folder| {
             let (answer, answered) = tokio::sync::oneshot::channel();
             let path = folder.path.clone();
-            let spawned = std::thread::Builder::new()
-                .name("rdp-drive-check".into())
-                .spawn(move || {
-                    let _ = answer.send(is_dir(&path));
-                });
-            if let Err(error) = &spawned {
-                tracing::warn!(%error, "could not check a shared folder");
-            }
-            (folder, spawned.ok().map(|_| answered))
+            // If this fails, `answer` goes with the closure, and the folder counts as missing.
+            spawn_thread("rdp-drive-check", move || {
+                let _ = answer.send(is_dir(&path));
+            });
+            (folder, answered)
         })
         .collect();
     let deadline = tokio::time::Instant::now() + timeout;
     let mut existing = Existing::default();
     for (folder, answered) in checks {
         // `None` when the check didn't answer in time.
-        let found = match answered {
-            Some(answered) => tokio::time::timeout_at(deadline, answered)
-                .await
-                .ok()
-                .map(|found| found.unwrap_or(false)),
-            None => Some(false),
-        };
+        let found = tokio::time::timeout_at(deadline, answered)
+            .await
+            .ok()
+            .map(|found| found.unwrap_or(false));
         match found {
             Some(true) => {
                 existing.found.push(folder.clone());

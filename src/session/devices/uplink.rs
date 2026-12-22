@@ -59,6 +59,7 @@ enum Kind {
 }
 
 struct Queued {
+    channel_id: u32,
     messages: Vec<SvcMessage>,
     kind: Kind,
 }
@@ -80,7 +81,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn push(&self, messages: Vec<SvcMessage>, kind: Kind) -> Result<(), Refused> {
+    fn push(&self, channel_id: u32, messages: Vec<SvcMessage>, kind: Kind) -> Result<(), Refused> {
         let mut queue = self.queue.locked();
         if queue.closed {
             return Err(Refused::Stopped);
@@ -106,13 +107,17 @@ impl Shared {
             }
             Kind::Other => {}
         }
-        queue.entries.push_back(Queued { messages, kind });
+        queue.entries.push_back(Queued {
+            channel_id,
+            messages,
+            kind,
+        });
         drop(queue);
         self.ready.notify_one();
         Ok(())
     }
 
-    fn pop(&self) -> Option<Vec<SvcMessage>> {
+    fn pop(&self) -> Option<(u32, Vec<SvcMessage>)> {
         let mut queue = self.queue.locked();
         let queued = queue.entries.pop_front()?;
         match queued.kind {
@@ -125,7 +130,7 @@ impl Shared {
             }
             Kind::Other => {}
         }
-        Some(queued.messages)
+        Some((queued.channel_id, queued.messages))
     }
 }
 
@@ -166,14 +171,14 @@ impl Uplink {
     /// a reply, which is never dropped.
     pub(super) fn audio(&self) -> DvcUplink {
         let this = self.clone();
-        Box::new(move |_channel_id, messages| {
+        Box::new(move |channel_id, messages| {
             let kind = if SENDING_AUDIO.with(Cell::get) {
                 Kind::Audio
             } else {
                 Kind::Other
             };
             this.shared
-                .push(messages, kind)
+                .push(channel_id, messages, kind)
                 .map_err(|_| pdu_other_err!("the session loop stopped"))
         })
     }
@@ -181,9 +186,9 @@ impl Uplink {
     /// For the camera device channels. Refuses a sample while [`MAX_QUEUED_SAMPLES`] wait.
     pub(super) fn samples(&self) -> SampleUplink {
         let this = self.clone();
-        Arc::new(move |_channel_id, messages| -> PduResult<()> {
+        Arc::new(move |channel_id, messages| -> PduResult<()> {
             this.shared
-                .push(messages, Kind::Sample)
+                .push(channel_id, messages, Kind::Sample)
                 .map_err(|refused| match refused {
                     Refused::Full => pdu_other_err!("the camera sample queue is full"),
                     Refused::Stopped => pdu_other_err!("the session loop stopped"),
@@ -193,13 +198,14 @@ impl Uplink {
 }
 
 impl UplinkReceiver {
-    /// The next queued messages, in the order they were queued. Waits while there are none.
-    pub(in crate::session) async fn recv(&mut self) -> Vec<SvcMessage> {
+    /// The next queued messages and the dynamic channel they are for, in the order they were
+    /// queued. Waits while there are none.
+    pub(in crate::session) async fn recv(&mut self) -> (u32, Vec<SvcMessage>) {
         loop {
             // Asked for before looking, so a push in between is not missed.
             let notified = self.shared.ready.notified();
-            if let Some(messages) = self.shared.pop() {
-                return messages;
+            if let Some(queued) = self.shared.pop() {
+                return queued;
             }
             notified.await;
         }
@@ -223,7 +229,7 @@ mod tests {
         vec![SvcMessage::from(vec![0u8; size])]
     }
 
-    fn sizes(messages: &[SvcMessage]) -> Vec<usize> {
+    fn sizes((_, messages): &(u32, Vec<SvcMessage>)) -> Vec<usize> {
         messages.iter().map(SvcMessage::unframed_pdu_size).collect()
     }
 
@@ -237,6 +243,16 @@ mod tests {
         assert!(samples(1, Vec::new()).is_err(), "the queue is full");
         receiver.recv().await;
         samples(1, Vec::new()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn messages_arrive_with_their_channel() {
+        let (uplink, mut receiver) = Uplink::new();
+        let (mut audio, samples) = (uplink.audio(), uplink.samples());
+        audio(3, marked(1)).unwrap();
+        samples(7, marked(2)).unwrap();
+        assert_eq!(receiver.recv().await.0, 3);
+        assert_eq!(receiver.recv().await.0, 7);
     }
 
     #[tokio::test]

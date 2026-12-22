@@ -16,7 +16,9 @@ fn capture() -> Capture {
     let capture = Capture::shared().expect("PipeWire reachable");
     // The thread starts in the background; wait for the first device list.
     for _ in 0..100 {
-        if !capture.devices().cameras.is_empty() || !capture.devices().microphones.is_empty() {
+        if !capture.devices().devices(DeviceKind::Camera).is_empty()
+            || !capture.devices().devices(DeviceKind::Microphone).is_empty()
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -26,10 +28,10 @@ fn capture() -> Capture {
 
 fn webcam(capture: &Capture) -> String {
     let list = capture.devices();
-    list.cameras
+    list.devices(DeviceKind::Camera)
         .iter()
         .find(|camera| camera.name.contains("C920"))
-        .or(list.cameras.first())
+        .or(list.devices(DeviceKind::Camera).first())
         .expect("a camera")
         .id
         .clone()
@@ -51,8 +53,8 @@ fn lists_devices() {
     let capture = capture();
     let list = capture.devices();
     println!("{list:#?}");
-    assert!(!list.microphones.is_empty());
-    assert!(!list.cameras.is_empty());
+    assert!(!list.devices(DeviceKind::Microphone).is_empty());
+    assert!(!list.devices(DeviceKind::Camera).is_empty());
     assert!(
         list.resolve(DeviceKind::Microphone, &DeviceChoice::Default)
             .is_some()
@@ -242,7 +244,7 @@ fn shared_does_not_block_and_names_are_remembered() {
     assert!(started.elapsed() < Duration::from_millis(500));
     let capture = capture();
     let list = capture.devices();
-    let camera = list.cameras.first().expect("a camera");
+    let camera = list.devices(DeviceKind::Camera).first().expect("a camera");
     assert_eq!(
         capture.device_name(DeviceKind::Camera, &camera.id),
         Some(camera.name.clone())
@@ -272,7 +274,11 @@ impl VirtualMicrophone {
             module: Some(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
         };
         wait_for(|| {
-            capture.with_devices(|list| list.microphones.iter().any(|d| d.id == Self::NAME))
+            capture.with_devices(|list| {
+                list.devices(DeviceKind::Microphone)
+                    .iter()
+                    .any(|d| d.id == Self::NAME)
+            })
         });
         microphone
     }

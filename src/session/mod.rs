@@ -38,7 +38,7 @@ use tokio::time::Instant;
 use self::devices::camera::Camera;
 use self::devices::microphone::Microphone;
 
-pub use crate::capture::{DeviceChoice, DeviceKind};
+pub use crate::capture::{DeviceChoice, DeviceKind, PerKind};
 
 pub const DEFAULT_RDP_PORT: u16 = 3389;
 
@@ -66,13 +66,10 @@ pub struct ConnectParams {
     pub scale_factor: u32,
     pub clipboard: bool,
     pub audio: bool,
-    /// Offer a microphone to the server, and which one. `None`: the server gets no microphone.
-    /// Offered, it starts off; [`SessionCommand::SetCapture`] turns it on.
-    pub microphone: Option<DeviceChoice>,
-    /// Offer a camera to the server, and which one. `None`: the server gets no camera.
-    /// Offered, the device is present on the remote computer for the whole connection and starts
-    /// off; [`SessionCommand::SetCapture`] turns it on.
-    pub camera: Option<DeviceChoice>,
+    /// Offer a microphone or a camera to the server, and which one. `None`: the server gets none.
+    /// Offered, it starts off; [`SessionCommand::SetCapture`] turns it on. A camera is present on
+    /// the remote computer for the whole connection.
+    pub capture: PerKind<Option<DeviceChoice>>,
     /// Remote monitors to advertise at connect time. `None` means one monitor of `desktop_size`.
     pub monitors: Option<Vec<MonitorSpec>>,
     /// Visual effects, and with them the link type reported to the server.
@@ -110,8 +107,7 @@ impl ConnectParams {
             scale_factor: 100,
             clipboard: false,
             audio: false,
-            microphone: None,
-            camera: None,
+            capture: PerKind::default(),
             monitors: None,
             visual_effects: VisualEffects::default(),
             reconnect: Reconnect::default(),
@@ -590,19 +586,17 @@ fn run_thread(
         } else {
             (None, None)
         };
-        // Wakes the session loop to look at the microphone and camera again.
         let recheck = Arc::new(tokio::sync::Notify::new());
         let channels = connect::Channels {
             clipboard: clipboard.as_ref(),
             audio: params.audio.then(audio::SharedPlayback::new),
-            microphone: params
-                .microphone
+            microphone: params.capture[DeviceKind::Microphone]
                 .is_some()
                 .then(|| Microphone::new(events.clone(), Arc::clone(&recheck))),
-            camera: params
-                .camera
+            camera: params.capture[DeviceKind::Camera]
                 .is_some()
                 .then(|| Camera::new(events.clone(), Arc::clone(&recheck))),
+            recheck,
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -641,7 +635,7 @@ async fn run_session(
     frame: &Arc<SharedFrame>,
 ) -> anyhow::Result<SessionEnd> {
     let mut carry = reconnect::Carryover {
-        desired: reconnect::Desired::offering(params.microphone.as_ref(), params.camera.as_ref()),
+        desired: reconnect::Desired::offering(&params.capture),
         ..reconnect::Carryover::default()
     };
     let mut reconnector = reconnect::Reconnector::new(params.reconnect, params.graphics_pipeline);

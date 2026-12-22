@@ -3,10 +3,6 @@
 use std::time::Duration;
 
 use anyhow::Context as _;
-use ironrdp::core::WriteBuf;
-use ironrdp::pdu::geometry::InclusiveRectangle;
-use ironrdp::pdu::rdp::headers::ShareDataPdu;
-use ironrdp::pdu::rdp::suppress_output::SuppressOutputPdu;
 use tokio::time::Instant;
 
 use super::Session;
@@ -96,20 +92,17 @@ impl Session<'_> {
     /// Sends Suppress Output: stop sending graphics, or resume and repaint the whole desktop.
     async fn send_suppress_output(&mut self, suppress: bool) -> anyhow::Result<()> {
         let (width, height) = self.desktop.size;
-        let desktop_rect = (!suppress).then(|| InclusiveRectangle {
-            left: 0,
-            top: 0,
-            right: layout::saturating_u16(width.saturating_sub(1)),
-            bottom: layout::saturating_u16(height.saturating_sub(1)),
-        });
-        let mut buf = WriteBuf::new();
-        self.stage
-            .encode_static(
-                &mut buf,
-                ShareDataPdu::SuppressOutput(SuppressOutputPdu { desktop_rect }),
+        let resume = (!suppress).then(|| {
+            (
+                layout::saturating_u16(width),
+                layout::saturating_u16(height),
             )
+        });
+        let frame = self
+            .stage
+            .encode_suppress_output(resume)
             .context("Encoding a Suppress Output PDU failed")?;
-        self.write(buf.filled()).await?;
+        self.write(&frame).await?;
         self.output.suppressed_at = suppress.then(Instant::now);
         Ok(())
     }

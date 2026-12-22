@@ -16,7 +16,7 @@ use super::devices::CaptureWish;
 use super::entra::Entra;
 use super::graphics::fallback::{self, GraphicsHealth, Recovery};
 use super::layout;
-use super::resize::Request;
+use super::resize::{Request, Size};
 use super::{
     ConnectParams, DeviceChoice, DeviceKind, MonitorSpec, Reconnect, ReconnectStatus,
     SessionCommand, SessionEnd,
@@ -326,12 +326,11 @@ impl Reconnector {
             Ok(end) => return ControlFlow::Break(Ok(end)),
             Err(error) => error,
         };
+        let reason = format!("{error:#}");
         let pending = if super::udp::is_udp_failure(&error) {
-            let reason = format!("{error:#}");
             tracing::warn!(%reason, "UDP transport failed; falling back to TCP");
             Pending::Refresh("Reconnecting over TCP after the UDP transport failed")
         } else if fallback::is_graphics_failure(&error) {
-            let reason = format!("{error:#}");
             match self.graphics_health.on_failure(now) {
                 Recovery::Refresh => {
                     tracing::warn!(%reason, "graphics pipeline failed; connecting again");
@@ -347,7 +346,6 @@ impl Reconnector {
                 }
             }
         } else if is_network_drop(&error) {
-            let reason = format!("{error:#}");
             tracing::warn!(%reason, "connection lost");
             Pending::Lost(reason)
         } else if error.is::<SessionLocked>() {
@@ -394,14 +392,13 @@ impl Wanted {
                 height,
                 scale_factor,
             } => {
-                if let Request::Single(size) = Request::single(*width, *height, *scale_factor) {
-                    params.desktop_size = (
-                        layout::saturating_u16(size.width),
-                        layout::saturating_u16(size.height),
-                    );
-                    params.scale_factor = size.scale;
-                    params.monitors = None;
-                }
+                let size = Size::normalized(*width, *height, *scale_factor);
+                params.desktop_size = (
+                    layout::saturating_u16(size.width),
+                    layout::saturating_u16(size.height),
+                );
+                params.scale_factor = size.scale;
+                params.monitors = None;
             }
             Self::Monitors(specs) => params.monitors = Some(specs.clone()),
         }
@@ -440,18 +437,11 @@ impl Desired {
     /// The state before the UI has said anything: layout unknown, microphone and camera off, on the
     /// device the connection parameters chose (so the camera advertised at connect is the one
     /// the user will turn on).
-    pub(super) fn offering(
-        microphone: Option<&DeviceChoice>,
-        camera: Option<&DeviceChoice>,
-    ) -> Self {
-        let wish = |choice: Option<&DeviceChoice>| CaptureWish {
-            on: false,
-            device: choice.cloned().unwrap_or_default(),
-        };
+    pub(super) fn offering(offered: &PerKind<Option<DeviceChoice>>) -> Self {
         Self {
-            capture: PerKind::new(|kind| match kind {
-                DeviceKind::Microphone => wish(microphone),
-                DeviceKind::Camera => wish(camera),
+            capture: PerKind::new(|kind| CaptureWish {
+                on: false,
+                device: offered[kind].clone().unwrap_or_default(),
             }),
             ..Self::default()
         }
@@ -998,7 +988,9 @@ mod tests {
     fn the_first_connection_offers_the_device_the_parameters_chose() {
         let (mic, cam) = (DeviceKind::Microphone, DeviceKind::Camera);
         let chosen = DeviceChoice::Device("cam.a".into());
-        let desired = Desired::offering(None, Some(&chosen));
+        let mut offered = PerKind::default();
+        offered[cam] = Some(chosen.clone());
+        let desired = Desired::offering(&offered);
         assert_eq!(desired.capture(mic), &CaptureWish::default());
         assert_eq!(
             desired.capture(cam),

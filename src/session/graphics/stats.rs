@@ -193,17 +193,18 @@ impl PipelineCounters {
     /// The counts since the last call, as `name count` pairs, zeros left out. Progressive PDUs
     /// carry their tile count in parentheses.
     fn take(&self) -> String {
-        fn push(parts: &mut Vec<String>, name: &str, count: u64) {
+        fn push(parts: &mut Vec<String>, name: &str, counter: &AtomicU64) {
+            let count = counter.swap(0, Ordering::Relaxed);
             if count > 0 {
                 parts.push(format!("{name} {count}"));
             }
         }
         let mut parts = Vec::new();
-        push(&mut parts, "frames", self.frames.swap(0, Ordering::Relaxed));
-        push(&mut parts, "avc420", self.avc420.swap(0, Ordering::Relaxed));
-        push(&mut parts, "avc444", self.avc444.swap(0, Ordering::Relaxed));
-        push(&mut parts, "clear", self.clear.swap(0, Ordering::Relaxed));
-        push(&mut parts, "planar", self.planar.swap(0, Ordering::Relaxed));
+        push(&mut parts, "frames", &self.frames);
+        push(&mut parts, "avc420", &self.avc420);
+        push(&mut parts, "avc444", &self.avc444);
+        push(&mut parts, "clear", &self.clear);
+        push(&mut parts, "planar", &self.planar);
         let progressive = self.progressive.swap(0, Ordering::Relaxed);
         let tiles = self.progressive_tiles.swap(0, Ordering::Relaxed);
         if progressive > 0 || tiles > 0 {
@@ -213,32 +214,12 @@ impl PipelineCounters {
             }
             parts.push(part);
         }
-        push(
-            &mut parts,
-            "remotefx",
-            self.remotefx.swap(0, Ordering::Relaxed),
-        );
-        push(
-            &mut parts,
-            "uncompressed",
-            self.uncompressed.swap(0, Ordering::Relaxed),
-        );
-        push(&mut parts, "alpha", self.alpha.swap(0, Ordering::Relaxed));
-        push(
-            &mut parts,
-            "fill",
-            self.solid_fill.swap(0, Ordering::Relaxed),
-        );
-        push(
-            &mut parts,
-            "copy",
-            self.surface_copy.swap(0, Ordering::Relaxed),
-        );
-        push(
-            &mut parts,
-            "cache",
-            self.cache_to_surface.swap(0, Ordering::Relaxed),
-        );
+        push(&mut parts, "remotefx", &self.remotefx);
+        push(&mut parts, "uncompressed", &self.uncompressed);
+        push(&mut parts, "alpha", &self.alpha);
+        push(&mut parts, "fill", &self.solid_fill);
+        push(&mut parts, "copy", &self.surface_copy);
+        push(&mut parts, "cache", &self.cache_to_surface);
         if parts.is_empty() {
             "none".to_owned()
         } else {

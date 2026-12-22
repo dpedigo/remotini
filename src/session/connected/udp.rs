@@ -155,11 +155,45 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Sends already-encoded dynamic channel messages over the UDP tunnel.
-    pub(super) async fn send_udp_messages(
+    /// Writes messages of dynamic channel `channel_id` over the transport Soft-Sync selected for
+    /// it. Returns false if they could not be encoded, which drops them all.
+    pub(super) async fn send_dvc(
         &mut self,
+        channel_id: u32,
         messages: Vec<SvcMessage>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
+        if self.stage.dvc_tunnel_for_channel(channel_id) == Some(SoftSyncTunnelType::RELIABLE_UDP) {
+            let payloads: Result<Vec<_>, _> = messages
+                .iter()
+                .map(SvcMessage::encode_unframed_pdu)
+                .collect();
+            match payloads {
+                Ok(payloads) => {
+                    for payload in payloads {
+                        self.send_udp(payload).await?;
+                    }
+                    return Ok(true);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, channel_id, "dropping dynamic channel data that could not be encoded");
+                }
+            }
+        } else {
+            match self.stage.encode_dvc_messages(messages) {
+                Ok(bytes) => {
+                    self.write(&bytes).await?;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, channel_id, "dropping dynamic channel data that could not be encoded");
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Sends the answers to data from the UDP tunnel back over it.
+    async fn send_udp_messages(&mut self, messages: Vec<SvcMessage>) -> anyhow::Result<()> {
         for message in messages {
             let payload = message
                 .encode_unframed_pdu()
@@ -170,7 +204,7 @@ impl Session<'_> {
     }
 
     /// Sends one higher-layer frame over the UDP tunnel.
-    pub(super) async fn send_udp(&mut self, payload: Vec<u8>) -> anyhow::Result<()> {
+    async fn send_udp(&mut self, payload: Vec<u8>) -> anyhow::Result<()> {
         let reason = match self.udp.transport.as_ref() {
             Some(transport) => match transport.send(payload).await {
                 Ok(()) => return Ok(()),

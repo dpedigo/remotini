@@ -26,8 +26,8 @@ use ironrdp::pdu::rdp::multitransport::{MultitransportRequestPdu, Multitransport
 use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
 use ironrdp_rdpeudp_tokio::UdpTlsConfig;
 use ironrdp_tokio::{
-    FramedWrite as _, NetworkClient, TokioFramed, connect_begin, connect_finalize,
-    connect_finalize_with_multitransport_data, mark_as_upgraded, single_sequence_step,
+    FramedWrite as _, NetworkClient, TokioFramed, connect_begin,
+    connect_finalize_with_multitransport, mark_as_upgraded, single_sequence_step,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -77,6 +77,8 @@ pub(super) struct Channels<'a> {
     pub audio: Option<SharedPlayback>,
     pub microphone: Option<Microphone>,
     pub camera: Option<Camera>,
+    /// Wakes the session loop to look at the microphone and camera again. Both hold it too.
+    pub recheck: Arc<tokio::sync::Notify>,
 }
 
 /// Everything the active session needs once the connection sequence has finished.
@@ -115,7 +117,7 @@ impl Connected {
         const USER_CHANNEL: u16 = 1002;
         let params = ConnectParams::for_tests();
         let config = build_config(&params, None, false, false);
-        let (drdynvc, capture) = Links::register(drdynvc, None, None);
+        let (drdynvc, capture) = Links::register(drdynvc, None, None, Arc::default());
         let mut static_channels = ironrdp::svc::StaticChannelSet::new();
         static_channels.insert(drdynvc);
         static_channels.attach_channel_id(
@@ -437,6 +439,7 @@ async fn handshake(
         drdynvc,
         channels.microphone.as_ref(),
         channels.camera.as_ref(),
+        Arc::clone(&channels.recheck),
     );
     let mut connector = ClientConnector::new(
         build_config(
@@ -553,41 +556,23 @@ async fn handshake(
         if let Some((entra, nonce)) = &entra {
             prove_entra_sign_in(&mut framed, &mut connector, entra, nonce, params, stage).await?;
         }
-        let outcome =
-            if udp.bootstrap.is_some() {
-                connect_finalize_with_multitransport_data(
-                    upgraded,
-                    connector,
-                    &mut framed,
-                    &mut NoNetwork,
-                    ServerName::new(host),
-                    server_public_key,
-                    None,
-                    async |request, _request_data, soft_sync| {
-                        Ok(handle_multitransport_request(
-                            request,
-                            soft_sync,
-                            &mut udp,
-                            udp_unavailable,
-                        )
-                        .await)
-                    },
+        let outcome = connect_finalize_with_multitransport(
+            upgraded,
+            connector,
+            &mut framed,
+            &mut NoNetwork,
+            ServerName::new(host),
+            server_public_key,
+            None,
+            async |request, soft_sync| {
+                Ok(
+                    handle_multitransport_request(request, soft_sync, &mut udp, udp_unavailable)
+                        .await,
                 )
-                .await
-                .map_err(|e| describe_connector_error(&e, params, stage))?
-            } else {
-                connect_finalize(
-                    upgraded,
-                    connector,
-                    &mut framed,
-                    &mut NoNetwork,
-                    ServerName::new(host),
-                    server_public_key,
-                    None,
-                )
-                .await
-                .map_err(|e| describe_connector_error(&e, params, stage))?
-            };
+            },
+        )
+        .await
+        .map_err(|e| describe_connector_error(&e, params, stage))?;
         outcome
             .into_connected()
             .map_err(|e| describe_connector_error(&e, params, stage))

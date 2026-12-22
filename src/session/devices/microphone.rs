@@ -228,9 +228,6 @@ impl Microphone {
         if packet_size == 0 || packet_size > MAX_DATA_PACKET_SIZE {
             return Err("invalid packet size");
         }
-        if !is_pcm16(capture_format) {
-            return Err("the capture format is not 16-bit PCM");
-        }
         let encoder = encoder_for(capture_format, encode_format)?;
         let pipeline = Arc::new(Pipeline::new(sink, packet_size, encoder));
         let id = self.with_state(|state| {
@@ -379,7 +376,7 @@ impl Microphone {
             matches!(state.wish.device, DeviceChoice::Device(_)).then(|| device.id.clone());
         let microphone = self.clone();
         let pipeline = Arc::clone(&open.pipeline);
-        let (id, choice, rate, channels) = (open.id, open.choice, open.rate, open.channels);
+        let (choice, rate, channels) = (open.choice, open.rate, open.channels);
         let valve = Valve::new();
         let gate = valve.handle();
         open.valve = Some(valve);
@@ -389,7 +386,7 @@ impl Microphone {
                 let (inner, device) = (Arc::downgrade(&microphone.inner), device.clone());
                 Box::new(move |reason| {
                     if let Some(inner) = inner.upgrade() {
-                        Microphone { inner }.ended(id, choice, &device, &reason);
+                        Microphone { inner }.ended(choice, &device, &reason);
                     }
                 })
             };
@@ -402,27 +399,20 @@ impl Microphone {
                 gate,
                 ended,
             );
-            microphone.opened(id, choice, &device, opened);
+            microphone.opened(choice, &device, opened);
         });
     }
 
-    /// The background open of the microphone chosen as `choice` of the capture `open_id` ended.
-    fn opened(
-        &self,
-        open_id: u64,
-        choice: u64,
-        device: &Device,
-        result: Result<CaptureStream, String>,
-    ) {
+    /// The background open of the microphone chosen as `choice` ended. Choices are numbered across
+    /// captures, so the number also tells whether its capture is still open.
+    fn opened(&self, choice: u64, device: &Device, result: Result<CaptureStream, String>) {
         // A stream nobody wants any more is closed here, on the worker, after the lock is gone.
         let mut unwanted = None;
         self.with_state(|state| {
             let State {
                 open, open_failed, ..
             } = state;
-            let current = open
-                .as_mut()
-                .filter(|open| open.id == open_id && open.choice == choice);
+            let current = open.as_mut().filter(|open| open.choice == choice);
             match (current, result) {
                 (Some(open), Ok(stream)) => {
                     open.silence = None;
@@ -450,10 +440,10 @@ impl Microphone {
         drop(unwanted);
     }
 
-    /// The microphone chosen as `choice` of the capture `open_id` stopped by itself (called on the
-    /// PipeWire thread). Silence takes over, as after a failed open, and the session loop opens the
-    /// microphone again at `reopen_at` if it had been running for a while.
-    fn ended(&self, open_id: u64, choice: u64, device: &Device, reason: &str) {
+    /// The microphone chosen as `choice` stopped by itself (called on the PipeWire thread). Silence
+    /// takes over, as after a failed open, and the session loop opens the microphone again at
+    /// `reopen_at` if it had been running for a while.
+    fn ended(&self, choice: u64, device: &Device, reason: &str) {
         let present = present_ids(DeviceKind::Microphone);
         let reopens = self.with_state(|state| {
             let State {
@@ -462,10 +452,7 @@ impl Microphone {
                 choices,
                 ..
             } = state;
-            let Some(open) = open
-                .as_mut()
-                .filter(|open| open.id == open_id && open.choice == choice)
-            else {
+            let Some(open) = open.as_mut().filter(|open| open.choice == choice) else {
                 return false;
             };
             // Before `opened` took the stream, it ran for no time.
@@ -493,11 +480,6 @@ impl Microphone {
         if reopens {
             self.inner.recheck.notify_one();
         }
-    }
-
-    /// Wakes the session loop when [`Self::reopen_at`] changed.
-    pub(in crate::session) fn recheck(&self) -> Arc<Notify> {
-        Arc::clone(&self.inner.recheck)
     }
 
     /// When the session loop should apply the wish again to open a stopped microphone again.

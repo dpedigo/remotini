@@ -1,6 +1,7 @@
 //! Turning a profile into what the session engine connects with.
 
 use super::{Profile, SignIn};
+use crate::capture::{DeviceKind, PerKind};
 use crate::session::{
     Authentication, ConnectParams, DEFAULT_RDP_PORT, MonitorSpec, Password, entra_computer_name,
 };
@@ -65,8 +66,10 @@ impl Profile {
             clipboard: self.clipboard,
             audio: self.audio,
             udp: self.udp,
-            microphone: self.microphone.then(|| self.microphone_device.clone()),
-            camera: self.camera.then(|| self.camera_device.clone()),
+            capture: PerKind::new(|kind| match kind {
+                DeviceKind::Microphone => self.microphone.then(|| self.microphone_device.clone()),
+                DeviceKind::Camera => self.camera.then(|| self.camera_device.clone()),
+            }),
             monitors: display.monitors.clone(),
             visual_effects: self.visual_effects,
             reconnect: self.reconnect,

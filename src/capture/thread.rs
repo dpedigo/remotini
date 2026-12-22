@@ -35,8 +35,8 @@ use smallvec::SmallVec;
 use super::controls::{self, Control, Controls, ControlsReader};
 use super::format::{self, Plane};
 use super::{
-    CameraFormat, CameraSink, Capture, CaptureInner, Device, DeviceKind, DeviceList, EndSink,
-    PixelFormat, Readiness, Shared,
+    CameraFormat, CameraSink, Capture, CaptureInner, CaptureStream, Device, DeviceKind, DeviceList,
+    EndSink, PerKind, PixelFormat, Readiness, Shared,
 };
 
 /// How long opening a stream may take before the caller gives up.
@@ -196,8 +196,8 @@ struct State {
     registry: RegistryRc,
     shared: Arc<Shared>,
     nodes: HashMap<u32, NodeEntry>,
-    default_microphone: Option<String>,
-    default_camera: Option<String>,
+    /// The system defaults PipeWire reports, listed or not.
+    defaults: PerKind<Option<String>>,
     metadata: Option<(u32, Metadata, MetadataListener)>,
     streams: HashMap<u64, ActiveStream>,
     pending: Vec<Pending>,
@@ -206,22 +206,21 @@ struct State {
 
 impl State {
     fn device_list(&self) -> DeviceList {
-        let mut microphones = Vec::new();
-        let mut cameras = Vec::new();
-        for entry in self.nodes.values() {
-            match entry.kind {
-                DeviceKind::Microphone => microphones.push(entry.device.clone()),
-                DeviceKind::Camera => cameras.push(entry.device.clone()),
-            }
-        }
-        let by_name = |a: &Device, b: &Device| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id));
-        microphones.sort_by(by_name);
-        cameras.sort_by(by_name);
+        let devices = PerKind::new(|kind| {
+            let mut devices: Vec<Device> = self
+                .nodes
+                .values()
+                .filter(|entry| entry.kind == kind)
+                .map(|entry| entry.device.clone())
+                .collect();
+            devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            devices
+        });
         DeviceList {
-            default_microphone: listed_default(self.default_microphone.as_deref(), &microphones),
-            default_camera: listed_default(self.default_camera.as_deref(), &cameras),
-            microphones,
-            cameras,
+            defaults: PerKind::new(|kind| {
+                listed_default(self.defaults[kind].as_deref(), &devices[kind])
+            }),
+            devices,
         }
     }
 
@@ -269,8 +268,7 @@ fn run(
         registry: registry.clone(),
         shared,
         nodes: HashMap::new(),
-        default_microphone: None,
-        default_camera: None,
+        defaults: PerKind::default(),
         metadata: None,
         streams: HashMap::new(),
         pending: Vec::new(),
@@ -424,12 +422,13 @@ fn on_global_added(state: &StateRef, object: &GlobalObject<&DictRef>) {
 
 fn on_default_changed(state: &StateRef, key: Option<&str>, value: Option<&str>) {
     let name = value.and_then(format::default_device_name);
-    let mut borrowed = state.borrow_mut();
-    match key {
-        Some("default.audio.source") => borrowed.default_microphone = name,
-        Some("default.video.source") => borrowed.default_camera = name,
+    let kind = match key {
+        Some("default.audio.source") => DeviceKind::Microphone,
+        Some("default.video.source") => DeviceKind::Camera,
         _ => return,
-    }
+    };
+    let mut borrowed = state.borrow_mut();
+    borrowed.defaults[kind] = name;
     if borrowed.startup.is_none() {
         borrowed.publish();
     }
@@ -932,54 +931,20 @@ impl Capture {
             .map_err(|_| anyhow!("the PipeWire thread has ended"))
     }
 
-    fn next_id(&self) -> u64 {
-        self.inner.next_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    pub(super) fn start_microphone(
+    /// Opens the stream whose command `command` builds from its id and the sender for the result.
+    pub(super) fn open(
         &self,
-        target: Option<String>,
-        rate: u32,
-        channels: u16,
-        on_audio: AudioSink,
-        ended: EndSink,
-    ) -> anyhow::Result<u64> {
+        command: impl FnOnce(u64, Ready) -> Command,
+    ) -> anyhow::Result<CaptureStream> {
         self.await_ready()?;
-        let id = self.next_id();
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (ready, answer) = mpsc::channel();
-        self.send(Command::OpenMicrophone {
-            id,
-            target,
-            rate,
-            channels,
-            on_audio,
-            ended,
-            ready,
-        })?;
+        self.send(command(id, ready))?;
         self.await_open(id, &answer)?;
-        Ok(id)
-    }
-
-    pub(super) fn start_camera(
-        &self,
-        target: String,
-        format: CameraFormat,
-        sink: CameraSink,
-        ended: EndSink,
-    ) -> anyhow::Result<u64> {
-        self.await_ready()?;
-        let id = self.next_id();
-        let (ready, answer) = mpsc::channel();
-        self.send(Command::OpenCamera {
+        Ok(CaptureStream {
             id,
-            target,
-            format,
-            sink,
-            ended,
-            ready,
-        })?;
-        self.await_open(id, &answer)?;
-        Ok(id)
+            capture: self.clone(),
+        })
     }
 
     fn await_open(

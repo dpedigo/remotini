@@ -32,6 +32,19 @@ pub(super) struct Size {
     pub scale: u32,
 }
 
+impl Size {
+    /// The nearest size and scale Display Control accepts.
+    pub fn normalized(width: u32, height: u32, scale: u32) -> Self {
+        let (width, height) = MonitorLayoutEntry::adjust_display_size(width, height);
+        let scale = MonitorLayoutEntry::adjust_desktop_scale_factor(scale);
+        Self {
+            width,
+            height,
+            scale,
+        }
+    }
+}
+
 /// A normalized request for the server: one desktop size, or a complete monitor layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Request {
@@ -42,13 +55,7 @@ pub(super) enum Request {
 impl Request {
     /// Normalizes a single-monitor size request.
     pub fn single(width: u32, height: u32, scale: u32) -> Self {
-        let (width, height) = MonitorLayoutEntry::adjust_display_size(width, height);
-        let scale = MonitorLayoutEntry::adjust_desktop_scale_factor(scale);
-        Self::Single(Size {
-            width,
-            height,
-            scale,
-        })
+        Self::Single(Size::normalized(width, height, scale))
     }
 
     /// Normalizes a monitor list. An empty list is ignored; a layout that cannot be expressed is logged

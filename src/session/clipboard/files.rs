@@ -286,26 +286,16 @@ pub(super) fn system_time_from_filetime(ticks: u64) -> SystemTime {
 
 /// Whether `Cliprdr::initiate_file_copy` keeps `descriptor`. It drops empty names, wire names over 259
 /// characters and absolute names, and a dropped entry shifts the index of every later one, so lists are
-/// filtered here first. The length counts UTF-16 units as well as characters, which is stricter than Cliprdr.
+/// filtered here first. The length counts UTF-16 units, never fewer than the characters Cliprdr counts.
 fn is_sendable_descriptor(descriptor: &FileDescriptor) -> bool {
     if descriptor.name.is_empty() {
         return false;
     }
-    let (first_component, wire_chars, wire_units) = match descriptor.relative_path.as_deref() {
-        Some(path) if !path.is_empty() => (
-            path,
-            path.chars().count() + 1 + descriptor.name.chars().count(),
-            path.encode_utf16().count() + 1 + descriptor.name.encode_utf16().count(),
-        ),
-        _ => (
-            descriptor.name.as_str(),
-            descriptor.name.chars().count(),
-            descriptor.name.encode_utf16().count(),
-        ),
+    let wire_name = match descriptor.relative_path.as_deref() {
+        Some(path) if !path.is_empty() => format!("{path}\\{}", descriptor.name),
+        _ => descriptor.name.clone(),
     };
-    wire_chars <= MAX_WIRE_NAME_LEN
-        && wire_units <= MAX_WIRE_NAME_LEN
-        && !is_absolute_wire_name(first_component)
+    wire_name.encode_utf16().count() <= MAX_WIRE_NAME_LEN && !is_absolute_wire_name(&wire_name)
 }
 
 fn is_absolute_wire_name(name: &str) -> bool {

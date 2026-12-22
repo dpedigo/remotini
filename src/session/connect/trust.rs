@@ -17,6 +17,7 @@ use anyhow::Context as _;
 use ironrdp_tls::CertificateValidationCallback;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use x509_cert::der::DateTime;
 
 use crate::session::{CertificateDecision, CertificateInfo, CertificateTrust, SessionEvent};
 
@@ -286,24 +287,10 @@ fn remember(path: &Path, key: String, pin: PinnedCertificate) -> anyhow::Result<
 
 /// Today's UTC date as `YYYY-MM-DD`.
 fn today() -> String {
-    let secs = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    civil_date(i64::try_from(secs / 86_400).unwrap_or(0))
-}
-
-/// Days since 1970-01-01 to `YYYY-MM-DD` (Hinnant's civil-from-days).
-fn civil_date(days: i64) -> String {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
+    DateTime::from_system_time(SystemTime::now()).map_or_else(
+        |_| "1970-01-01".to_owned(),
+        |now| format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day()),
+    )
 }
 
 #[cfg(test)]
@@ -398,13 +385,6 @@ mod tests {
             fingerprint(b""),
             "E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24:27:AE:41:E4:64:9B:93:4C:A4:95:99:1B:78:52:B8:55"
         );
-    }
-
-    #[test]
-    fn dates() {
-        assert_eq!(civil_date(0), "1970-01-01");
-        assert_eq!(civil_date(20_453), "2025-12-31");
-        assert_eq!(civil_date(19_782), "2024-02-29");
     }
 
     #[test]

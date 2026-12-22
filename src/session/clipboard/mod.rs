@@ -106,7 +106,7 @@ use self::backend::{FileLink, FilesBackend, Paste};
 use self::files::LocalFileSource;
 use self::remote::{Published, RemoteFiles};
 use self::remote_fs::Mount;
-use crate::sync::LockExt as _;
+use crate::sync::{LockExt as _, spawn_thread};
 
 const URI_LIST: &str = "text/uri-list";
 const TEXT: &str = "text/plain;charset=utf-8";
@@ -391,12 +391,12 @@ impl FileSupport {
         });
         let (reader, jobs) = channel();
         let threads = [
-            spawn("clipboard-watch", {
+            spawn_thread("clipboard-watch", {
                 let (probe, remote, queue) =
                     (Arc::clone(&probe), Arc::clone(&remote), queue.clone());
                 move || run_watch(&probe, &remote, &messages, &queue)
             }),
-            spawn("clipboard-files", {
+            spawn_thread("clipboard-files", {
                 let queue = queue.clone();
                 move || read_files(&jobs, &queue)
             }),
@@ -415,14 +415,6 @@ impl FileSupport {
             threads,
         })
     }
-}
-
-fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(body)
-        .inspect_err(|error| tracing::warn!(%error, name, "cannot start a clipboard thread"))
-        .ok()
 }
 
 /// Re-announces files the bridge's announcement may have missed, each time the watcher sees a change, and

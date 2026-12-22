@@ -130,7 +130,8 @@ enum Step {
     /// No input for [`input::IDLE_NUDGE_AFTER`] with `prevent_lock` on.
     IdleNudge,
     /// Microphone or camera data for a dynamic channel.
-    Uplink(Vec<SvcMessage>),
+    /// Microphone or camera data and the dynamic channel it is for.
+    Uplink(u32, Vec<SvcMessage>),
     /// A microphone or camera was plugged in or removed, the camera's formats were read, or it is
     /// time to subscribe to device changes again or to read the camera's formats again.
     DevicesChanged,
@@ -405,9 +406,9 @@ impl<'a> Session<'a> {
                     message = recv_clipboard(clipboard) => Step::Clipboard(message),
                     _ = housekeeping.tick(), if clipboard.is_some() => Step::ClipboardHousekeeping,
                     () = sleep_until(nudge_at) => Step::IdleNudge,
-                    messages = self.capture.uplink.recv() => Step::Uplink(messages),
+                    (channel, messages) = self.capture.uplink.recv() => Step::Uplink(channel, messages),
                     () = devices_changed(&mut self.capture.devices_changed) => Step::DevicesChanged,
-                    () = notified(&self.capture.recheck) => Step::DevicesChanged,
+                    () = self.capture.recheck.notified() => Step::DevicesChanged,
                     () = notified(&self.drive_completions) => Step::DrivesAnswered,
                     () = sleep_until(resubscribe_at) => Step::DevicesChanged,
                     () = sleep_until(recheck_at) => Step::DevicesChanged,
@@ -448,8 +449,8 @@ impl<'a> Session<'a> {
                     Flow::Continue
                 }
                 Step::IdleNudge => self.nudge().await?,
-                Step::Uplink(messages) => {
-                    self.send_uplink(messages).await?;
+                Step::Uplink(channel, messages) => {
+                    self.send_uplink(channel, messages).await?;
                     Flow::Continue
                 }
                 Step::DevicesChanged => {

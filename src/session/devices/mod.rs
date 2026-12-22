@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::capture::{Capture, Device};
 use crate::session::{CaptureActivity, DeviceChoice, DeviceKind, SessionEvent};
-use crate::sync::LockExt;
+use crate::sync::{LockExt, spawn_thread};
 
 /// What the UI last asked of a microphone or camera ([`SessionCommand::SetCapture`]). Both start
 /// off.
@@ -117,13 +117,8 @@ struct Worker {
 impl Worker {
     fn new(name: &str) -> Self {
         let (jobs, queue) = mpsc::channel::<Job>();
-        let spawned = std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || queue.into_iter().for_each(|job| job()));
-        if let Err(error) = spawned {
-            // The queue went with the closure: jobs then run where they are submitted.
-            tracing::warn!(%error, name, "could not start a device thread");
-        }
+        // If this fails, the queue goes with the closure: jobs then run where they are submitted.
+        spawn_thread(name, move || queue.into_iter().for_each(|job| job()));
         Self { jobs }
     }
 
@@ -227,24 +222,20 @@ impl Paced {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                let mut due = Instant::now() + interval;
-                while !flag.load(Ordering::Acquire) {
-                    let now = Instant::now();
-                    if now < due {
-                        std::thread::park_timeout(due - now);
-                        continue;
-                    }
-                    if !tick() {
-                        break;
-                    }
-                    due = next_deadline(due, Instant::now(), interval);
+        let thread = spawn_thread(name, move || {
+            let mut due = Instant::now() + interval;
+            while !flag.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now < due {
+                    std::thread::park_timeout(due - now);
+                    continue;
                 }
-            })
-            .inspect_err(|error| tracing::warn!(%error, name, "could not start a paced thread"))
-            .ok();
+                if !tick() {
+                    break;
+                }
+                due = next_deadline(due, Instant::now(), interval);
+            }
+        });
         Self { stop, thread }
     }
 }
