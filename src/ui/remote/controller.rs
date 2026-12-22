@@ -12,7 +12,7 @@ use super::dialogs::{self, CertificateDialog, EntraSignInDialog};
 use super::geometry;
 use super::header::SEND_KEYS;
 use super::plan::SessionPlan;
-use super::texture::DesktopTexture;
+use super::texture::{DesktopTexture, TextureUpdate};
 use super::view::{self, Slot};
 use super::window::MonitorWindow;
 use crate::capture::{DeviceChoice, DeviceKind, KINDS, PerKind};
@@ -646,10 +646,14 @@ impl Controller {
             return;
         }
         self.stall_check.cancel();
-        if self.texture.update_from(&self.handle.frame) {
-            for window in &self.windows {
-                window.view.queue_draw();
+        match self.texture.update_from(&self.handle.frame) {
+            TextureUpdate::Changed => {
+                for window in &self.windows {
+                    window.view.queue_draw();
+                }
             }
+            TextureUpdate::Refused => self.handle.send(SessionCommand::PublishFrame),
+            TextureUpdate::Unchanged => {}
         }
         if self.texture.has_frame() {
             for window in &self.windows {

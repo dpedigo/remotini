@@ -1,21 +1,27 @@
 //! The framebuffer shared between the session thread (writer) and the UI thread (reader).
 //!
-//! The session copies decoded pixels in with [`SharedFrame::update`] / [`SharedFrame::replace`]; the UI
-//! takes them out with [`SharedFrame::take_update`]. The "wake the UI" flag is owned by this module:
+//! The session copies damaged pixels in with [`SharedFrame::update`] / [`SharedFrame::replace`]; the
+//! UI takes them out with [`SharedFrame::take_update`]. The "wake the UI" flag is owned by this module:
 //! a writer is told whether it must send `FrameReady`, and `take_update` re-arms it, both under the lock.
 //!
-//! # Handing pixels over without copying the frame
+//! # Handing pixels over with one copy
 //!
-//! The writer keeps the complete current frame in ordinary memory. A take publishes a buffer from a
-//! small pool ([`FramePixels`], owned, so a texture can wrap it without a copy): one an earlier take
-//! handed out and the UI has since dropped. That buffer is brought up to date by copying in only the
-//! rectangles damaged since it was handed out, which a short history of each take's damage records.
-//! Only when no pooled buffer fits (the first takes, a new generation, the UI still holding them
-//! all, or too much damage since) is the whole frame copied, the same as a plain copy would always
-//! cost.
+//! The session writes straight from the decoded image into the buffer the UI takes next
+//! ([`FramePixels`], owned, so a texture can wrap it without a copy). Until the UI takes it, later
+//! damage goes into the same buffer. After that the session continues in a buffer from a small pool,
+//! one the UI has since dropped, and brings it up to date by also copying the rectangles damaged
+//! since it was handed out, which a short history of each frame's damage records. Only when no
+//! pooled buffer fits (the first frames, a new generation, the UI still holding them all, or too
+//! much damage since) is the whole image copied.
 //!
-//! Pool buffers come from a [`FrameMemory`]: heap memory, or dmabufs the GPU shows directly. The
-//! CPU only writes them, never reads them back.
+//! Taking a frame copies no pixels, so the UI thread only wraps them in a texture. The decoded image
+//! is the only other complete frame: a taken buffer can't be had again, and a UI that lost one asks
+//! the session to publish everything ([`SessionCommand::PublishFrame`]).
+//!
+//! Buffers come from a [`FrameMemory`]: heap memory, or dmabufs the GPU shows directly. The CPU
+//! only writes them, never reads them back.
+//!
+//! [`SessionCommand::PublishFrame`]: crate::session::SessionCommand::PublishFrame
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
@@ -30,7 +36,7 @@ use super::frame_memory::{BufferKind, DmabufPlane, FrameMemory, Storage};
 const BYTES_PER_PIXEL: usize = 4;
 /// Idle buffers kept for reuse. The UI holds one or two (the texture on screen and the one it replaces).
 const POOL_LIMIT: usize = 2;
-/// Takes whose damage is remembered; a pooled buffer older than this is refreshed with a full copy.
+/// Frames whose damage is remembered; a pooled buffer older than this is refreshed with a full copy.
 const HISTORY_LIMIT: usize = 8;
 /// Pending damage rectangles beyond this collapse into one covering the whole frame. The UI takes
 /// frames on its frame clock, which stops while no window is drawn (all minimized), and the server
@@ -47,6 +53,16 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// All of a desktop of `width` x `height`.
+    pub(in crate::session) fn whole((width, height): (u32, u32)) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
     fn area(&self) -> usize {
         self.width as usize * self.height as usize
     }
@@ -62,7 +78,7 @@ impl Rect {
 /// What changed since the UI last took an update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameDamage {
-    /// Everything (first update, or the framebuffer was reallocated): rebuild the texture.
+    /// Everything (first update, or a new generation): rebuild the texture.
     Full,
     Rects(Vec<Rect>),
 }
@@ -77,13 +93,13 @@ pub struct FrameUpdate {
     pub damage: FrameDamage,
     /// R,G,B,A bytes, `stride` bytes per row; alpha is meaningless (treat as opaque).
     pub pixels: FramePixels,
-    /// What the take copied to keep the writer's buffer complete.
-    pub cost: TakeCost,
+    /// What the session copied to make this frame.
+    pub cost: CopyCost,
 }
 
-/// The copying a take did on the UI thread, for statistics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TakeCost {
+/// The copying one frame took on the session thread, for statistics.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CopyCost {
     pub bytes: usize,
     /// True when the whole frame was copied (no pooled buffer could be refreshed from damage).
     pub full: bool,
@@ -122,30 +138,40 @@ impl Drop for FramePixels {
     }
 }
 
-/// Pixels plus the state they show: a frame of `generation` as of take number `take` (0: never
-/// written).
+/// Pixels plus the state they show: frame number `frame` of `generation` (0: never written).
 #[derive(Debug)]
 struct Buffer {
     storage: Storage,
     generation: u64,
-    take: u64,
+    frame: u64,
 }
 
 type Pool = Mutex<Vec<Buffer>>;
+
+/// The decoded image the session copies from: RGBA rows, `stride` bytes apart.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    pixels: &'a [u8],
+    stride: usize,
+}
+
+/// The frame the UI takes next: complete, and up to date with everything published.
+#[derive(Debug)]
+struct Ready {
+    buffer: Buffer,
+    cost: CopyCost,
+}
 
 #[derive(Debug, Default)]
 struct FrameState {
     width: u32,
     height: u32,
-    /// The writer's copy: the complete current frame, tightly packed RGBA, stride = width * 4.
-    pixels: Vec<u8>,
-    /// Rectangles changed since the UI last took them.
-    damage: Vec<Rect>,
-    /// Incremented whenever the framebuffer is reallocated.
+    /// `None` once the UI took it, until the next damage.
+    ready: Option<Ready>,
+    /// Incremented by [`SharedFrame::replace`] and [`SharedFrame::frame_refused`].
     generation: u64,
-    /// Takes of the current generation so far.
-    takes: u64,
-    /// The damage of each recent take, oldest first, tagged with the take's number.
+    /// The damage of each recent frame of this generation, oldest first, tagged with the frame's
+    /// number (from 1). The last one is `ready`'s while there is one.
     history: VecDeque<(u64, Vec<Rect>)>,
     /// Set when the writer was told to notify the UI; cleared by `take_update`. Guarded by the lock so a
     /// wakeup can never be lost between "damage added" and "UI took damage".
@@ -158,8 +184,34 @@ impl FrameState {
         !std::mem::replace(&mut self.notify_pending, true)
     }
 
-    /// The rectangles changed after take `since`, and their size in bytes. A rectangle inside a
-    /// newer one is left out: a region that repaints in every take is listed once. `None` when the
+    fn whole(&self) -> Rect {
+        Rect::whole((self.width, self.height))
+    }
+
+    fn frame_bytes(&self) -> usize {
+        self.whole().area() * BYTES_PER_PIXEL
+    }
+
+    /// The number of the newest frame of this generation, 0 before the first.
+    fn newest_frame(&self) -> u64 {
+        self.history.back().map_or(0, |(frame, _)| *frame)
+    }
+
+    /// Adds `rects` to the newest frame's damage.
+    fn record_damage(&mut self, rects: &[Rect]) {
+        let whole = self.whole();
+        let Some((_, damage)) = self.history.back_mut() else {
+            return;
+        };
+        damage.extend_from_slice(rects);
+        if damage.len() > DAMAGE_LIMIT {
+            damage.clear();
+            damage.push(whole);
+        }
+    }
+
+    /// The rectangles changed after frame `since`, and their size in bytes. A rectangle inside a
+    /// newer one is left out: a region that repaints in every frame is listed once. `None` when the
     /// history does not reach back that far or the rectangles add up to half the frame.
     fn missed(&self, since: u64) -> Option<(Vec<Rect>, usize)> {
         let (oldest, _) = self.history.front()?;
@@ -170,7 +222,7 @@ impl FrameState {
         let mut bytes = 0;
         let newest_first = self.history.iter().rev();
         for rect in newest_first
-            .take_while(|(take, _)| *take > since)
+            .take_while(|(frame, _)| *frame > since)
             .flat_map(|(_, rects)| rects)
         {
             // Only so many are compared, to bound the search when small rectangles pile up.
@@ -178,7 +230,7 @@ impl FrameState {
                 continue;
             }
             bytes += rect.area() * BYTES_PER_PIXEL;
-            if bytes >= self.pixels.len() / 2 {
+            if bytes >= self.frame_bytes() / 2 {
                 return None;
             }
             missed.push(*rect);
@@ -186,46 +238,40 @@ impl FrameState {
         Some((missed, bytes))
     }
 
-    /// Brings `buffer` up to the current frame by copying what changed since its take, or the whole
-    /// frame when it was never written, the history does not reach back that far, or that is no
+    /// Brings `buffer` up to the newest frame by copying what changed since its own, or the whole
+    /// image when it was never written, the history does not reach back that far, or that is no
     /// more work.
-    fn refresh(&self, buffer: &mut Buffer, current_take: u64) -> TakeCost {
-        let len = self.pixels.len();
-        let missed = self.missed(buffer.take);
-        buffer.generation = self.generation;
-        buffer.take = current_take;
-        let source_stride = self.width as usize * BYTES_PER_PIXEL;
-        let target_stride = buffer.storage.stride();
-        let Some((missed, bytes)) = missed else {
-            buffer.storage.write(|target| {
-                if target_stride == source_stride {
-                    target[..len].copy_from_slice(&self.pixels);
-                    return;
-                }
-                for (row, source) in self.pixels.chunks_exact(source_stride).enumerate() {
-                    let at = row * target_stride;
-                    target[at..at + source_stride].copy_from_slice(source);
-                }
-            });
-            return TakeCost {
-                bytes: len,
-                full: true,
-            };
-        };
-        buffer.storage.write(|target| {
-            for rect in &missed {
-                let row_bytes = rect.width as usize * BYTES_PER_PIXEL;
-                let x = rect.x as usize * BYTES_PER_PIXEL;
-                for row in rect.y as usize..(rect.y + rect.height) as usize {
-                    let from = row * source_stride + x;
-                    let to = row * target_stride + x;
-                    target[to..to + row_bytes]
-                        .copy_from_slice(&self.pixels[from..from + row_bytes]);
-                }
+    fn refresh(&self, buffer: &mut Buffer, source: Source<'_>) -> CopyCost {
+        let (rects, cost) = match self.missed(buffer.frame) {
+            Some((rects, bytes)) => (rects, CopyCost { bytes, full: false }),
+            None => {
+                let bytes = self.frame_bytes();
+                (vec![self.whole()], CopyCost { bytes, full: true })
             }
-        });
-        TakeCost { bytes, full: false }
+        };
+        copy_rects(&mut buffer.storage, source, &rects);
+        buffer.frame = self.newest_frame();
+        cost
     }
+}
+
+/// Copies `rects`, which lie within the frame, from `source` to the same place in `target`.
+fn copy_rects(target: &mut Storage, source: Source<'_>, rects: &[Rect]) {
+    let target_stride = target.stride();
+    target.write(|target| {
+        for rect in rects {
+            let row_bytes = rect.width as usize * BYTES_PER_PIXEL;
+            let x = rect.x as usize * BYTES_PER_PIXEL;
+            for row in rect.y as usize..(rect.y + rect.height) as usize {
+                let from = row * source.stride + x;
+                let to = row * target_stride + x;
+                let Some(pixels) = source.pixels.get(from..from + row_bytes) else {
+                    break;
+                };
+                target[to..to + row_bytes].copy_from_slice(pixels);
+            }
+        }
+    });
 }
 
 /// Framebuffer shared between the session thread (writer) and the UI thread (reader).
@@ -239,48 +285,27 @@ pub struct SharedFrame {
 }
 
 impl SharedFrame {
-    /// Clears the pending-notify flag and takes the accumulated damage and the current pixels.
+    /// Clears the pending-notify flag and takes the frame the session made ready, with the damage since
+    /// the previous take. Copies no pixels.
     ///
     /// Damage is [`FrameDamage::Full`] when `seen_generation` is `None` or differs from the current
-    /// generation. Returns `None` (and leaves nothing pending) when there is no damage and the generation is
-    /// unchanged, or when the framebuffer is empty (0x0).
+    /// generation. Returns `None` when nothing was published since the last take, or when the
+    /// framebuffer is empty (0x0).
     pub fn take_update(&self, seen_generation: Option<u64>) -> Option<FrameUpdate> {
         let mut state = self.state.locked();
         state.notify_pending = false;
-        let rects = std::mem::take(&mut state.damage);
-        if state.width == 0 || state.height == 0 {
-            return None;
-        }
-        let damage = if seen_generation != Some(state.generation) {
-            FrameDamage::Full
-        } else if rects.is_empty() {
-            return None;
-        } else {
-            FrameDamage::Rects(rects.clone())
+        let Ready { buffer, cost } = state.ready.take()?;
+        let damage = match state.history.back() {
+            Some((_, rects)) if seen_generation == Some(state.generation) => {
+                FrameDamage::Rects(rects.clone())
+            }
+            _ => FrameDamage::Full,
         };
-
-        state.takes += 1;
-        let take = state.takes;
-        state.history.push_back((take, rects));
-        if state.history.len() > HISTORY_LIMIT {
-            state.history.pop_front();
-        }
-
-        let generation = state.generation;
-        let mut buffer = match self.reusable_buffer(generation) {
-            Some(buffer) => buffer,
-            None => Buffer {
-                storage: self.memory.locked().allocate(state.width, state.height),
-                generation,
-                take: 0,
-            },
-        };
-        let cost = state.refresh(&mut buffer, take);
         Some(FrameUpdate {
             width: state.width,
             height: state.height,
             stride: buffer.storage.stride(),
-            generation,
+            generation: state.generation,
             damage,
             pixels: FramePixels {
                 buffer: Some(buffer),
@@ -290,20 +315,55 @@ impl SharedFrame {
         })
     }
 
+    /// Starts the next frame with damage `rects`, in a buffer brought up to date from `source`.
+    fn start_frame(&self, state: &mut FrameState, source: Source<'_>, rects: &[Rect]) {
+        let frame = state.newest_frame() + 1;
+        state.history.push_back((frame, Vec::new()));
+        if state.history.len() > HISTORY_LIMIT {
+            state.history.pop_front();
+        }
+        state.record_damage(rects);
+        let mut buffer = match self.reusable_buffer(state.generation) {
+            Some(buffer) => buffer,
+            None => Buffer {
+                storage: self.memory.locked().allocate(state.width, state.height),
+                generation: state.generation,
+                frame: 0,
+            },
+        };
+        let cost = state.refresh(&mut buffer, source);
+        state.ready = Some(Ready { buffer, cost });
+    }
+
     /// The most recent idle buffer of `generation` and of the current kind; others are discarded.
     fn reusable_buffer(&self, generation: u64) -> Option<Buffer> {
         let kind = self.memory.locked().kind();
         let mut idle = self.pool.locked();
         idle.retain(|b| b.generation == generation && b.storage.kind() == kind);
-        let newest = (0..idle.len()).max_by_key(|&i| idle[i].take)?;
+        let newest = (0..idle.len()).max_by_key(|&i| idle[i].frame)?;
         Some(idle.swap_remove(newest))
     }
 
-    /// Sets where new buffers come from; idle buffers of another kind are dropped.
+    /// Sets where new buffers come from; idle buffers of another kind are dropped. A frame already
+    /// made ready stays as it is.
     pub fn set_memory(&self, memory: FrameMemory) {
         let kind = memory.kind();
         *self.memory.locked() = memory;
         self.pool.locked().retain(|b| b.storage.kind() == kind);
+    }
+
+    /// Call when the frame just taken can't be shown: GTK refused its dmabuf. Later frames use heap
+    /// memory, and the next one is [`FrameDamage::Full`], because what the lost one changed never
+    /// reached the screen. A frame made ready meanwhile is dropped: it would be refused too. The
+    /// session must publish everything again ([`SessionCommand::PublishFrame`]), or nothing arrives
+    /// until the next damage.
+    ///
+    /// [`SessionCommand::PublishFrame`]: crate::session::SessionCommand::PublishFrame
+    pub fn frame_refused(&self) {
+        let mut state = self.state.locked();
+        state.ready = None;
+        state.generation += 1;
+        self.set_memory(FrameMemory::heap());
     }
 
     /// Where new buffers come from now (an allocator that failed has fallen back to the heap).
@@ -317,29 +377,28 @@ impl SharedFrame {
         (state.width, state.height)
     }
 
-    /// Reallocates the frame to match `image` and bumps the generation (the UI sees `Full` damage).
+    /// Starts a new generation with all of `image` (the UI sees `Full` damage).
     /// Returns true if the caller must send `FrameReady`.
     pub(in crate::session) fn replace(&self, image: &DecodedImage) -> bool {
-        self.replace_pixels(
-            u32::from(image.width()),
-            u32::from(image.height()),
-            image.data(),
-        )
+        let size = (u32::from(image.width()), u32::from(image.height()));
+        self.replace_pixels(image.data(), image.stride(), size)
     }
 
-    fn replace_pixels(&self, width: u32, height: u32, pixels: &[u8]) -> bool {
+    fn replace_pixels(&self, pixels: &[u8], stride: usize, (width, height): (u32, u32)) -> bool {
         let mut state = self.state.locked();
         state.width = width;
         state.height = height;
-        state.pixels.clear();
-        state.pixels.extend_from_slice(pixels);
-        state.damage.clear();
+        state.ready = None;
         state.history.clear();
         state.generation += 1;
+        if width == 0 || height == 0 {
+            return false;
+        }
+        self.start_frame(&mut state, Source { pixels, stride }, &[]);
         state.arm_notification()
     }
 
-    /// Copies every rectangle from `image` into the frame under one lock and records the damage.
+    /// Copies every rectangle from `image` into the next frame under one lock and records the damage.
     /// Returns true if the caller must send `FrameReady`.
     pub(in crate::session) fn update(&self, image: &DecodedImage, rects: &[Rect]) -> bool {
         let size = (u32::from(image.width()), u32::from(image.height()));
@@ -348,43 +407,31 @@ impl SharedFrame {
 
     fn update_pixels(
         &self,
-        source: &[u8],
+        pixels: &[u8],
         stride: usize,
         size: (u32, u32),
         rects: &[Rect],
     ) -> bool {
-        if rects.is_empty() {
-            return false;
-        }
         let mut state = self.state.locked();
         let (width, height) = (state.width, state.height);
         if size != (width, height) {
             tracing::debug!("image and shared frame sizes differ; dropping stale damage");
             return false;
         }
-        for rect in rects {
-            let Some(rect) = clamp(*rect, width, height) else {
-                continue;
-            };
-            let row_bytes = rect.width as usize * BYTES_PER_PIXEL;
-            for row in rect.y..rect.y + rect.height {
-                let from = row as usize * stride + rect.x as usize * BYTES_PER_PIXEL;
-                let to = (row as usize * width as usize + rect.x as usize) * BYTES_PER_PIXEL;
-                let Some(src) = source.get(from..from + row_bytes) else {
-                    break;
-                };
-                state.pixels[to..to + row_bytes].copy_from_slice(src);
-            }
-            state.damage.push(rect);
+        let rects: Vec<Rect> = rects
+            .iter()
+            .filter_map(|rect| clamp(*rect, width, height))
+            .collect();
+        if rects.is_empty() {
+            return false;
         }
-        if state.damage.len() > DAMAGE_LIMIT {
-            state.damage.clear();
-            state.damage.push(Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            });
+        let source = Source { pixels, stride };
+        if let Some(ready) = &mut state.ready {
+            copy_rects(&mut ready.buffer.storage, source, &rects);
+            ready.cost.bytes += rects.iter().map(Rect::area).sum::<usize>() * BYTES_PER_PIXEL;
+            state.record_damage(&rects);
+        } else {
+            self.start_frame(&mut state, source, &rects);
         }
         state.arm_notification()
     }
@@ -434,6 +481,14 @@ mod tests {
     /// A `width` x `height` source whose every byte is `value`.
     fn filled(width: u32, height: u32, value: u8) -> Vec<u8> {
         vec![value; (width * height) as usize * BYTES_PER_PIXEL]
+    }
+
+    /// Sets every byte of `rect` in an image `width` pixels wide, as decoding an update does.
+    fn paint(image: &mut [u8], width: u32, rect: Rect, value: u8) {
+        for y in rect.y..rect.y + rect.height {
+            let start = (y * width + rect.x) as usize * BYTES_PER_PIXEL;
+            image[start..start + rect.width as usize * BYTES_PER_PIXEL].fill(value);
+        }
     }
 
     fn pixel(pixels: &FramePixels, width: u32, x: u32, y: u32) -> u8 {
@@ -493,7 +548,7 @@ mod tests {
     #[test]
     fn taken_pixels_do_not_change_afterwards() {
         let frame = SharedFrame::default();
-        frame.replace_pixels(4, 4, &filled(4, 4, 1));
+        frame.replace_pixels(&filled(4, 4, 1), 16, (4, 4));
         let first = frame.take_update(None).unwrap();
         frame.update_pixels(&filled(4, 4, 9), 16, (4, 4), &[rect(0, 0, 4, 4)]);
         assert_eq!(
@@ -508,23 +563,26 @@ mod tests {
     #[test]
     fn a_returned_buffer_is_refreshed_from_damage_only() {
         let frame = SharedFrame::default();
-        frame.replace_pixels(4, 4, &filled(4, 4, 1));
+        let mut image = filled(4, 4, 1);
+        frame.replace_pixels(&image, 16, (4, 4));
         let first = frame.take_update(None).unwrap();
         assert!(first.cost.full, "nothing to reuse yet");
         let generation = first.generation;
 
         // Damage while the UI holds the first buffer, then the UI drops it.
-        frame.update_pixels(&filled(4, 4, 2), 16, (4, 4), &[rect(0, 0, 1, 1)]);
+        paint(&mut image, 4, rect(0, 0, 1, 1), 2);
+        frame.update_pixels(&image, 16, (4, 4), &[rect(0, 0, 1, 1)]);
         let second = frame.take_update(Some(generation)).unwrap();
         assert!(second.cost.full, "the first buffer is still held");
         drop(first);
 
-        frame.update_pixels(&filled(4, 4, 3), 16, (4, 4), &[rect(3, 3, 1, 1)]);
+        paint(&mut image, 4, rect(3, 3, 1, 1), 3);
+        frame.update_pixels(&image, 16, (4, 4), &[rect(3, 3, 1, 1)]);
         let third = frame.take_update(Some(generation)).unwrap();
-        // The writer resumed in the returned first buffer: it missed the damage of takes 2 and 3.
+        // The session resumed in the returned first buffer: it missed the damage of frames 2 and 3.
         assert_eq!(
             third.cost,
-            TakeCost {
+            CopyCost {
                 bytes: 2 * BYTES_PER_PIXEL,
                 full: false
             }
@@ -536,7 +594,8 @@ mod tests {
         // The buffer now being written must hold the same complete frame.
         drop(second);
         drop(third);
-        frame.update_pixels(&filled(4, 4, 4), 16, (4, 4), &[rect(1, 0, 1, 1)]);
+        paint(&mut image, 4, rect(1, 0, 1, 1), 4);
+        frame.update_pixels(&image, 16, (4, 4), &[rect(1, 0, 1, 1)]);
         let fourth = frame.take_update(Some(generation)).unwrap();
         assert!(!fourth.cost.full);
         let expected = [(0, 0, 2), (1, 0, 4), (3, 3, 3), (1, 1, 1)];
@@ -548,11 +607,9 @@ mod tests {
     #[test]
     fn buffers_of_an_old_generation_are_not_reused() {
         let frame = SharedFrame::default();
-        frame.replace_pixels(4, 4, &filled(4, 4, 1));
-        let first = frame.take_update(None).unwrap();
-        let second = frame.take_update(Some(0)).unwrap();
-        drop((first, second));
-        frame.replace_pixels(4, 4, &filled(4, 4, 5));
+        frame.replace_pixels(&filled(4, 4, 1), 16, (4, 4));
+        drop(frame.take_update(None).unwrap());
+        frame.replace_pixels(&filled(4, 4, 5), 16, (4, 4));
         let update = frame.take_update(None).unwrap();
         assert!(update.cost.full);
         assert_eq!(pixel(&update.pixels, 4, 2, 2), 5);
@@ -561,7 +618,7 @@ mod tests {
     #[test]
     fn piled_up_damage_collapses_to_the_whole_frame() {
         let frame = SharedFrame::default();
-        frame.replace_pixels(4, 4, &filled(4, 4, 1));
+        frame.replace_pixels(&filled(4, 4, 1), 16, (4, 4));
         let generation = frame.take_update(None).unwrap().generation;
         let source = filled(4, 4, 2);
         for _ in 0..=DAMAGE_LIMIT {
@@ -572,48 +629,58 @@ mod tests {
     }
 
     #[test]
-    fn padded_rows_are_filled_row_by_row() {
-        let frame = SharedFrame::default();
-        // Pixel (x, y) of the source holds x + 10 * y in every byte.
+    fn padded_rows_are_copied_row_by_row() {
+        // Pixel (x, y) of the source holds x + 10 * y in every byte; its rows are padded by a pixel,
+        // the target's by two.
         let source: Vec<u8> = (0..3u8)
-            .flat_map(|y| (0..4u8).flat_map(move |x| [x + 10 * y; BYTES_PER_PIXEL]))
+            .flat_map(|y| (0..5u8).flat_map(move |x| [x + 10 * y; BYTES_PER_PIXEL]))
             .collect();
-        frame.replace_pixels(4, 3, &source);
-        let mut state = frame.state.locked();
-        state.takes = 1;
-        state.history.push_back((1, Vec::new()));
-        let stride = 4 * BYTES_PER_PIXEL + 8;
-        let mut buffer = Buffer {
-            storage: Storage::heap_with_stride(3, stride),
-            generation: state.generation,
-            take: 0,
+        let source = Source {
+            pixels: &source,
+            stride: 5 * BYTES_PER_PIXEL,
         };
-        assert!(state.refresh(&mut buffer, 1).full);
+        let stride = 6 * BYTES_PER_PIXEL;
         let at = |pixels: &[u8], x: usize, y: usize| pixels[y * stride + x * BYTES_PER_PIXEL];
-        let bytes = buffer.storage.heap_bytes().to_vec();
-        assert_eq!(at(&bytes, 3, 0), 3);
-        assert_eq!(at(&bytes, 2, 2), 22);
-        assert_eq!(bytes[4 * BYTES_PER_PIXEL], 0, "padding is left alone");
+        let mut target = Storage::heap_with_stride(3, stride);
+        copy_rects(&mut target, source, &[rect(1, 1, 1, 1)]);
+        assert_eq!(at(target.heap_bytes(), 1, 1), 11);
+        assert_eq!(at(target.heap_bytes(), 2, 1), 0, "outside the rectangle");
 
-        // A later rectangle lands at the same padded position.
-        state.pixels[(4 + 1) * BYTES_PER_PIXEL] = 99;
-        state.takes = 2;
-        state.history.push_back((2, vec![rect(1, 1, 1, 1)]));
-        let cost = state.refresh(&mut buffer, 2);
+        copy_rects(&mut target, source, &[rect(0, 0, 4, 3)]);
+        assert_eq!(at(target.heap_bytes(), 3, 0), 3);
+        assert_eq!(at(target.heap_bytes(), 2, 2), 22);
+        assert_eq!(at(target.heap_bytes(), 4, 0), 0, "padding is left alone");
+    }
+
+    #[test]
+    fn damage_before_the_take_goes_into_the_same_frame() {
+        let frame = SharedFrame::default();
+        frame.replace_pixels(&filled(4, 4, 1), 16, (4, 4));
+        let first = frame.take_update(None).unwrap();
+        let generation = first.generation;
+        drop(first);
+        let (a, b) = (rect(0, 0, 1, 1), rect(3, 3, 1, 1));
+        assert!(frame.update_pixels(&filled(4, 4, 2), 16, (4, 4), &[a]));
+        assert!(!frame.update_pixels(&filled(4, 4, 3), 16, (4, 4), &[b]));
+        let update = frame.take_update(Some(generation)).unwrap();
+        assert_eq!(update.damage, FrameDamage::Rects(vec![a, b]));
         assert_eq!(
-            cost,
-            TakeCost {
-                bytes: BYTES_PER_PIXEL,
+            update.cost,
+            CopyCost {
+                bytes: 2 * BYTES_PER_PIXEL,
                 full: false
             }
         );
-        assert_eq!(at(buffer.storage.heap_bytes(), 1, 1), 99);
+        for (x, y, value) in [(0, 0, 2), (3, 3, 3), (1, 1, 1)] {
+            assert_eq!(pixel(&update.pixels, 4, x, y), value, "pixel ({x}, {y})");
+        }
+        assert!(frame.take_update(Some(generation)).is_none());
     }
 
     #[test]
     fn a_region_that_repaints_every_take_is_copied_once() {
         let frame = SharedFrame::default();
-        frame.replace_pixels(4, 4, &filled(4, 4, 1));
+        frame.replace_pixels(&filled(4, 4, 1), 16, (4, 4));
         let first = frame.take_update(None).unwrap();
         let generation = first.generation;
         // A quarter of the frame or more: counted twice, it would force a full copy.
@@ -626,7 +693,7 @@ mod tests {
         let third = frame.take_update(Some(generation)).unwrap();
         assert_eq!(
             third.cost,
-            TakeCost {
+            CopyCost {
                 bytes: region.area() * BYTES_PER_PIXEL,
                 full: false
             }
@@ -639,7 +706,7 @@ mod tests {
     #[test]
     fn too_much_missed_damage_copies_everything() {
         let frame = SharedFrame::default();
-        frame.replace_pixels(4, 4, &filled(4, 4, 1));
+        frame.replace_pixels(&filled(4, 4, 1), 16, (4, 4));
         let first = frame.take_update(None).unwrap();
         let generation = first.generation;
         drop(first);
@@ -650,5 +717,44 @@ mod tests {
             "half the frame changed: one copy of all of it"
         );
         assert_eq!(pixel(&update.pixels, 4, 0, 0), 2);
+    }
+
+    #[test]
+    fn damage_after_a_refused_frame_includes_what_it_carried() {
+        let frame = SharedFrame::default();
+        frame.replace_pixels(&filled(4, 4, 1), 16, (4, 4));
+        let shown = frame.take_update(None).unwrap();
+        let mut image = filled(4, 4, 1);
+        paint(&mut image, 4, rect(0, 0, 1, 1), 2);
+        frame.update_pixels(&image, 16, (4, 4), &[rect(0, 0, 1, 1)]);
+        let refused = frame.take_update(Some(shown.generation)).unwrap();
+        drop(refused);
+        frame.frame_refused();
+
+        // Before the session answers `PublishFrame`, another update arrives and is shown.
+        paint(&mut image, 4, rect(3, 3, 1, 1), 3);
+        frame.update_pixels(&image, 16, (4, 4), &[rect(3, 3, 1, 1)]);
+        let next = frame.take_update(Some(shown.generation)).unwrap();
+        assert_eq!(next.damage, FrameDamage::Full);
+        for (x, y, value) in [(0, 0, 2), (3, 3, 3), (1, 1, 1)] {
+            assert_eq!(pixel(&next.pixels, 4, x, y), value, "pixel ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_frame_made_ready_before_the_refusal_is_dropped() {
+        let frame = SharedFrame::default();
+        frame.replace_pixels(&filled(4, 4, 1), 16, (4, 4));
+        let refused = frame.take_update(None).unwrap();
+        frame.update_pixels(&filled(4, 4, 2), 16, (4, 4), &[rect(0, 0, 1, 1)]);
+        drop(refused);
+        frame.frame_refused();
+        assert!(frame.take_update(None).is_none());
+
+        // The session publishes everything again and wakes the UI.
+        assert!(frame.replace_pixels(&filled(4, 4, 2), 16, (4, 4)));
+        let update = frame.take_update(None).unwrap();
+        assert_eq!(update.damage, FrameDamage::Full);
+        assert_eq!(pixel(&update.pixels, 4, 3, 3), 2);
     }
 }

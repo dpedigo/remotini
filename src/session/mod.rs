@@ -24,7 +24,7 @@ pub use entra::{
     is_redirect as is_entra_redirect,
 };
 pub use graphics::frame_memory::{FrameMemory, LINEAR, XB24};
-pub use graphics::framebuffer::{FrameDamage, FrameUpdate, Rect, SharedFrame, TakeCost};
+pub use graphics::framebuffer::{CopyCost, FrameDamage, FrameUpdate, Rect, SharedFrame};
 pub use graphics::stats::{Reporter, Timing};
 
 use std::fmt;
@@ -315,6 +315,8 @@ pub enum SessionCommand {
     /// shows it again. The latest value carries over to a reconnect and is applied as soon as the
     /// new connection is up.
     SetVisible(bool),
+    /// Publish the whole desktop to the [`SharedFrame`] again: the UI lost the frame it took.
+    PublishFrame,
     /// The local network changed (an address, a route, a VPN); `available` is false when there is no
     /// network at all. A live connection whose local address is gone is dropped at once instead of
     /// waiting for TCP to time out. While reconnecting, the wait pauses without a network and is cut

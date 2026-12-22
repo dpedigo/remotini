@@ -345,14 +345,14 @@ impl<'a> Session<'a> {
                     actual = ?desktop,
                     "the server did not apply the requested monitor layout; reporting one monitor"
                 );
-                vec![whole_desktop(desktop)]
+                vec![Rect::whole(desktop)]
             }
             None => {
                 tracing::info!(
                     ?desktop,
                     "no monitor layout in effect; reporting one monitor"
                 );
-                vec![whole_desktop(desktop)]
+                vec![Rect::whole(desktop)]
             }
         };
         self.emit(SessionEvent::Layout { desktop, monitors });
@@ -785,6 +785,14 @@ impl<'a> Session<'a> {
                 self.apply_output_state().await?;
                 Ok(Flow::Continue)
             }
+            SessionCommand::PublishFrame => {
+                // Before a new connection's first graphics there is nothing to show; they publish
+                // the whole frame themselves.
+                if !self.keep_old_frame {
+                    self.publish_full_frame();
+                }
+                Ok(Flow::Continue)
+            }
             SessionCommand::NetworkChanged { .. } => {
                 self.desired.absorb(&command);
                 self.check_local_address()?;
@@ -905,7 +913,7 @@ impl<'a> Session<'a> {
         let started = std::time::Instant::now();
         let woke = self.frame.replace(&self.desktop.image);
         self.stats
-            .record_publish(&[whole_desktop(self.desktop.size)], started.elapsed(), woke);
+            .record_publish(&[Rect::whole(self.desktop.size)], started.elapsed(), woke);
         if woke {
             self.emit(SessionEvent::FrameReady);
         }
@@ -933,15 +941,6 @@ fn processing_failed(error: anyhow::Error) -> anyhow::Error {
 /// desktop did not change size (otherwise the old pixels would not fit anyway).
 fn keeps_old_frame(frame: (u32, u32), desktop: (u32, u32)) -> bool {
     frame != (0, 0) && frame == desktop
-}
-
-fn whole_desktop((width, height): (u32, u32)) -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    }
 }
 
 /// Tidies a server-supplied reason: drops a leading `[category]` tag and capitalizes it.
@@ -1007,6 +1006,74 @@ mod tests {
 
     /// The Set Error Info PDU Windows sent when an Entra session locked, as Remotini logged it.
     const LOCKED: &str = "03 00 00 24 02 f0 80 68 00 01 03 eb 30 16 16 00 17 00 00 00 ea 03 01 00 00 01 16 00 2f 00 00 00 1c 00 00 00";
+
+    /// Runs a session with nothing coming from the server until `ui` returns, then disconnects it.
+    async fn run_with_ui<F: Future<Output = ()>>(
+        frame: &Arc<SharedFrame>,
+        ui: impl FnOnce(
+            tokio::sync::mpsc::UnboundedSender<SessionCommand>,
+            async_channel::Receiver<SessionEvent>,
+        ) -> F,
+    ) {
+        let (client, _server) = tokio::io::duplex(64 * 1024);
+        let connected = Connected::for_tests(
+            Box::new(client),
+            ironrdp::dvc::DrdynvcClient::new(),
+            UdpState::new(None),
+        );
+        let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, events) = async_channel::unbounded();
+        let mut carry = Carryover::default();
+        let mut clipboard = None;
+        let session = run(
+            connected,
+            &mut clipboard,
+            &mut receiver,
+            &mut carry,
+            &sender,
+            frame,
+        );
+        tokio::select! {
+            end = session => panic!("the session ended early: {end:?}"),
+            done = tokio::time::timeout(Duration::from_secs(5), ui(commands, events)) => {
+                done.expect("the session did not answer");
+            }
+        }
+    }
+
+    async fn frame_ready(events: &async_channel::Receiver<SessionEvent>) {
+        while !matches!(events.recv().await.unwrap(), SessionEvent::FrameReady) {}
+    }
+
+    #[tokio::test]
+    async fn publish_frame_replaces_a_frame_the_ui_lost() {
+        let frame = Arc::new(SharedFrame::default());
+        run_with_ui(&frame, async |commands, events| {
+            frame_ready(&events).await;
+            drop(frame.take_update(None).unwrap());
+            frame.frame_refused();
+            assert!(frame.take_update(None).is_none());
+            commands.send(SessionCommand::PublishFrame).unwrap();
+            frame_ready(&events).await;
+            let update = frame.take_update(None).unwrap();
+            assert_eq!((update.width, update.height), (1280, 720));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn publish_frame_keeps_the_old_pixels_until_the_first_graphics() {
+        let frame = Arc::new(SharedFrame::default());
+        // The previous connection's desktop, of the same size.
+        frame.replace(&DecodedImage::new(PixelFormat::RgbA32, 1280, 720));
+        let shown = frame.take_update(None).unwrap().generation;
+        run_with_ui(&frame, async |commands, _events| {
+            commands.send(SessionCommand::PublishFrame).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        })
+        .await;
+        assert!(frame.take_update(Some(shown)).is_none());
+    }
 
     #[test]
     fn queued_commands_defer_reads_for_a_bounded_number_of_turns() {

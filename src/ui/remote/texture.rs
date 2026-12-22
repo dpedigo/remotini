@@ -9,9 +9,19 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::session::{
-    FrameDamage, FrameMemory, FrameUpdate, LINEAR, Rect, Reporter, SharedFrame, TakeCost, Timing,
+    CopyCost, FrameDamage, FrameMemory, FrameUpdate, LINEAR, Rect, Reporter, SharedFrame, Timing,
     XB24,
 };
+
+/// What [`DesktopTexture::update_from`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureUpdate {
+    Unchanged,
+    /// The views must redraw.
+    Changed,
+    /// The frame couldn't be shown and is lost. The next one comes in ordinary memory.
+    Refused,
+}
 
 /// Owns the texture on screen. It is updated once per frame and drawn by every [`super::view::DesktopView`].
 #[derive(Default)]
@@ -25,8 +35,8 @@ pub struct DesktopTexture {
 
 impl DesktopTexture {
     /// Pulls pending damage out of the shared framebuffer and updates the texture.
-    /// Returns true if the texture changed (the views must redraw).
-    pub fn update_from(&self, frame: &SharedFrame) -> bool {
+    /// On [`TextureUpdate::Refused`] the session must publish the frame again.
+    pub fn update_from(&self, frame: &SharedFrame) -> TextureUpdate {
         if !self.memory_chosen.replace(true) {
             choose_memory(frame);
         }
@@ -36,7 +46,7 @@ impl DesktopTexture {
         };
         let started = Instant::now();
         let Some(update) = frame.take_update(seen) else {
-            return false;
+            return TextureUpdate::Unchanged;
         };
         let taken = started.elapsed();
         let generation = update.generation;
@@ -45,20 +55,10 @@ impl DesktopTexture {
         let texture = match build_texture(update, reusable.as_ref()) {
             Ok(texture) => texture,
             Err(error) => {
-                // GTK refused the dmabuf. Use ordinary memory from now on and take the whole frame
-                // again, so nothing this take carried is lost.
+                // GTK refused the dmabuf, and what this take carried with it.
                 tracing::warn!(%error, "showing a dmabuf frame failed; frames use ordinary memory");
-                frame.set_memory(FrameMemory::heap());
-                let Some(update) = frame.take_update(None) else {
-                    return false;
-                };
-                match build_texture(update, None) {
-                    Ok(texture) => texture,
-                    Err(error) => {
-                        tracing::error!(%error, "showing a frame failed");
-                        return false;
-                    }
-                }
+                frame.frame_refused();
+                return TextureUpdate::Refused;
             }
         };
         // The previous texture is released here; its buffer returns to the frame's pool once GTK is done with it.
@@ -69,7 +69,7 @@ impl DesktopTexture {
             cost,
             frame.buffer_kind().name(),
         );
-        true
+        TextureUpdate::Changed
     }
 
     /// The current texture, if a frame has arrived.
@@ -188,7 +188,7 @@ fn damage_region(rects: &[Rect]) -> gtk::cairo::Region {
     gtk::cairo::Region::create_rectangles(&rectangles)
 }
 
-/// What the UI thread spent turning frames into textures during one report period. Logged when the
+/// What turning frames into textures cost during one report period. Logged when the
 /// period ends and when the texture is dropped (the session ended).
 #[derive(Default)]
 struct PresentStats {
@@ -199,18 +199,20 @@ struct PresentStats {
 /// The counters of [`PresentStats`], kept apart so resetting them never runs its `Drop`.
 #[derive(Default)]
 struct PresentCounters {
-    /// `take_update`: waiting for the frame lock and refreshing the writer's buffer.
+    /// `take_update`: waiting for the frame lock.
     take: Timing,
     /// Wrapping the pixels in a texture.
     build: Timing,
+    /// Frames the session thread made with a full copy.
     full_copies: u64,
+    /// What the session thread copied to make the frames.
     copied_bytes: u64,
     /// Where the frame buffers live (`memory`, `udmabuf`, `gbm`).
     buffers: &'static str,
 }
 
 impl PresentStats {
-    fn record(&mut self, take: Duration, build: Duration, cost: TakeCost, buffers: &'static str) {
+    fn record(&mut self, take: Duration, build: Duration, cost: CopyCost, buffers: &'static str) {
         // A period starts with its first frame, so idle time before it doesn't dilute the rates.
         if self.counters.take.count() == 0 {
             self.reporter.restart();
