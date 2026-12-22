@@ -96,7 +96,8 @@ pub(super) fn protocol_name(protocol: RequestedProtocol) -> &'static str {
 }
 
 /// The UDP transport failed after Soft-Sync moved channels to it. Sits in the error chain so the
-/// reconnect can establish the session again over TCP.
+/// reconnect can establish the session again over TCP. Call [`mark_unavailable`] before raising it:
+/// that is what keeps the next connection off UDP.
 #[derive(Debug)]
 pub(super) struct UdpFailed(pub String);
 

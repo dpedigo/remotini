@@ -2,25 +2,26 @@
 //! resizes. It runs what `connect` produced ([`Connected`]) until the connection ends.
 //!
 //! Its parts: [`input`] (keys, pointer, idle nudge), [`output`] (Suppress Output, redraws),
-//! [`reactivation`] (the desktop changing after a resize), [`devices`] (microphone and camera).
+//! [`resize`] (asking for a new desktop layout), [`reactivation`] (the desktop changing after it),
+//! [`devices`] (microphone and camera), [`udp`] (the UDP tunnel).
 
 mod devices;
 pub(super) mod input;
 mod output;
 mod reactivation;
+mod resize;
+mod udp;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
+use ironrdp::connector::DesktopSize;
 use ironrdp::connector::connection_activation::ConnectionActivationFactory;
-use ironrdp::connector::{DesktopSize, MultitransportResult};
-use ironrdp::dvc::pdu::SoftSyncTunnelType;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::Database;
 use ironrdp::pdu::Action;
 use ironrdp::pdu::rdp::capability_sets::InputFlags;
-use ironrdp::pdu::rdp::multitransport::MultitransportResponsePdu;
 use ironrdp::pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
 use ironrdp::rdpdr::Rdpdr;
@@ -46,10 +47,10 @@ use super::graphics::fallback::{self, DecodeDrops, DropVerdict, GraphicsFailed};
 use super::graphics::framebuffer;
 use super::graphics::stats::GraphicsStats;
 use super::reconnect::{
-    Absorbed, Carryover, Desired, SessionLocked, Wanted, error_chain, net_error, sleep_until,
+    Absorbed, Carryover, Desired, SessionLocked, Wanted, net_error, sleep_until,
 };
-use super::resize::{Request, Resizer};
-use super::udp::{self, BootstrapDone, UdpState};
+use super::resize::Resizer;
+use super::udp::{BootstrapDone, UdpState, mark_unavailable, recv as recv_udp, wait_bootstrap};
 use super::{PointerShape, Rect, SessionCommand, SessionEnd, SessionEvent, SharedFrame};
 
 type Reader = TokioFramed<ReadHalf<Stream>>;
@@ -268,7 +269,7 @@ impl<'a> Session<'a> {
         {
             tracing::warn!(%error, "could not enable the UDP dynamic channel tunnel; falling back to TCP");
             udp.transport = None;
-            udp::mark_unavailable(&mut carry.udp_unavailable);
+            mark_unavailable(&mut carry.udp_unavailable);
         }
         let drive_completions = stage
             .get_svc_processor::<Rdpdr>()
@@ -410,8 +411,8 @@ impl<'a> Session<'a> {
                     () = notified(&self.drive_completions) => Step::DrivesAnswered,
                     () = sleep_until(resubscribe_at) => Step::DevicesChanged,
                     () = sleep_until(recheck_at) => Step::DevicesChanged,
-                    payload = udp::recv(udp_transport, udp_ready), if read => Step::UdpPayload(payload),
-                    done = udp::wait_bootstrap(udp_bootstrap) => Step::UdpBootstrapped(done),
+                    payload = recv_udp(udp_transport, udp_ready), if read => Step::UdpPayload(payload),
+                    done = wait_bootstrap(udp_bootstrap) => Step::UdpBootstrapped(done),
                     () = sleep_until(closing_at) => {
                         tracing::info!("server did not acknowledge the disconnect in time; closing");
                         return Ok(SessionEnd::Disconnected);
@@ -426,7 +427,10 @@ impl<'a> Session<'a> {
                     commands_open = false;
                     self.begin_shutdown().await?
                 }
-                Step::ResizeDue => self.service_resize().await?,
+                Step::ResizeDue => {
+                    self.service_resize().await?;
+                    Flow::Continue
+                }
                 Step::Clipboard(Some(message)) if self.closing.is_none() => {
                     let bytes = clipboard::process_message(&mut self.stage, message);
                     self.write(&bytes).await?;
@@ -457,7 +461,10 @@ impl<'a> Session<'a> {
                     Flow::Continue
                 }
                 Step::UdpPayload(payload) => self.on_udp_payload(payload).await?,
-                Step::UdpBootstrapped(done) => self.on_udp_bootstrapped(done).await?,
+                Step::UdpBootstrapped(done) => {
+                    self.on_udp_bootstrapped(done).await?;
+                    Flow::Continue
+                }
             };
             match flow {
                 Flow::Continue => {}
@@ -505,11 +512,9 @@ impl<'a> Session<'a> {
             reader.last_read_at(),
         );
         let elapsed = started.elapsed();
-        let graphics = processed.as_ref().is_ok_and(|outputs| {
-            outputs
-                .iter()
-                .any(|o| matches!(o, ActiveStageOutput::GraphicsUpdate(_)))
-        });
+        let graphics = processed
+            .as_ref()
+            .is_ok_and(|outputs| updates_graphics(outputs));
         if action == Action::FastPath {
             self.stats.record_fastpath(&payload, elapsed);
         } else {
@@ -541,83 +546,30 @@ impl<'a> Session<'a> {
                         "data from the server failed to process"
                     ),
                 }
-                let error =
-                    anyhow::Error::new(error).context("Processing data from the server failed");
-                if fallback::raised_by_graphics_pipeline(&error) {
-                    return Err(anyhow::Error::new(GraphicsFailed(format!("{error:#}"))));
-                }
-                return Err(error);
+                return Err(processing_failed(
+                    anyhow::Error::new(error).context("Processing data from the server failed"),
+                ));
             }
         };
-        let flow = self.handle_outputs(outputs).await?;
-        self.sync_transport_stats();
-        if action == Action::X224 && !closing {
-            self.check_decode_drops().await?;
-        }
-        if graphics && self.output.ignored(Instant::now()) {
-            self.repeat_suppress_output().await?;
-        }
-        if self.stage.take_bitmap_recovery_request() {
-            tracing::info!("the server sent a bitmap that failed to decode; requesting a redraw");
-            self.request_full_redraw().await?;
-        }
-        self.stats.report_if_due();
-        if self.resizer.has_parked() && self.stage.display_control_ready() == Some(true) {
-            tracing::debug!("Display Control opened; sending the pending resize");
-            self.resizer.display_control_opened(Instant::now());
-        }
-        Ok(flow)
+        // Fast-path data doesn't go through the graphics pipeline, so it can't add to its drops.
+        self.finish_processing(outputs, graphics, action == Action::X224)
+            .await
     }
 
-    fn sync_transport_stats(&mut self) {
+    /// What follows processing data from the server, over TCP or UDP: acts on `outputs`, asks for
+    /// what is missing on the screen and sends a resize that waited for its channel. `graphics`:
+    /// the outputs update the desktop. `check_drops`: the data may have carried graphics pipeline
+    /// updates.
+    async fn finish_processing(
+        &mut self,
+        outputs: Vec<ActiveStageOutput>,
+        graphics: bool,
+        check_drops: bool,
+    ) -> anyhow::Result<Flow> {
         self.stats
             .set_udp(self.stage.reliable_udp_dvc_tunnel_in_use());
-    }
-
-    /// Handles one frame from the reliable UDP tunnel, or its close.
-    async fn on_udp_payload(&mut self, payload: Option<Vec<u8>>) -> anyhow::Result<Flow> {
-        let Some(payload) = payload else {
-            self.on_udp_loss("the UDP tunnel closed".to_owned()).await?;
-            return Ok(Flow::Continue);
-        };
-        if payload.is_empty() {
-            return Ok(Flow::Continue);
-        }
-        if !self.stage.reliable_udp_dvc_tunnel_in_use() {
-            // The server can send on UDP right after its Soft-Sync request, before that request
-            // arrives over TCP. Keep this frame and stop reading the tunnel until the switch.
-            self.udp.pending_payload = Some(payload);
-            return Ok(Flow::Continue);
-        }
-        let started = std::time::Instant::now();
-        let processed = self.stage.process_dvc_tunnel(
-            &mut self.desktop.image,
-            SoftSyncTunnelType::RELIABLE_UDP,
-            &payload,
-        );
-        let elapsed = started.elapsed();
-        let graphics = processed.as_ref().is_ok_and(|(_, outputs)| {
-            outputs
-                .iter()
-                .any(|o| matches!(o, ActiveStageOutput::GraphicsUpdate(_)))
-        });
-        self.stats.record_channel(&payload, elapsed, graphics);
-        let (batch, outputs) = match processed {
-            Ok(ok) => ok,
-            Err(error) => {
-                let error =
-                    anyhow::Error::new(error).context("Processing data from the UDP tunnel failed");
-                if fallback::raised_by_graphics_pipeline(&error) {
-                    return Err(anyhow::Error::new(GraphicsFailed(format!("{error:#}"))));
-                }
-                return Err(error);
-            }
-        };
-        self.follow_graphics_reset();
-        self.stats.set_udp(true);
-        self.send_udp_messages(batch.into_messages()).await?;
         let flow = self.handle_outputs(outputs).await?;
-        if self.closing.is_none() {
+        if check_drops && self.closing.is_none() {
             self.check_decode_drops().await?;
         }
         if graphics && self.output.ignored(Instant::now()) {
@@ -633,147 +585,6 @@ impl<'a> Session<'a> {
             self.resizer.display_control_opened(Instant::now());
         }
         Ok(flow)
-    }
-
-    /// Finishes a background UDP bootstrap and answers its multitransport request.
-    async fn on_udp_bootstrapped(&mut self, done: BootstrapDone) -> anyhow::Result<Flow> {
-        match done.result {
-            Ok(transport) => {
-                self.send_multitransport_response(done.request_id, MultitransportResult::Success)
-                    .await?;
-                if self.closing.is_some() {
-                    drop(transport);
-                    return Ok(Flow::Continue);
-                }
-                if let Err(error) = self.stage.enable_reliable_udp_dvc_tunnel() {
-                    tracing::warn!(%error, "could not enable the UDP dynamic channel tunnel; falling back to TCP");
-                    drop(transport);
-                    udp::mark_unavailable(self.udp_unavailable);
-                    return Ok(Flow::Continue);
-                }
-                self.udp.transport = Some(transport);
-                tracing::info!(
-                    protocol = udp::protocol_name(done.protocol),
-                    "UDP transport active"
-                );
-            }
-            Err(error) => {
-                tracing::warn!(
-                    protocol = udp::protocol_name(done.protocol),
-                    %error,
-                    "UDP transport failed; falling back to TCP"
-                );
-                udp::mark_unavailable(self.udp_unavailable);
-                self.send_multitransport_response(
-                    done.request_id,
-                    MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
-                )
-                .await?;
-            }
-        }
-        Ok(Flow::Continue)
-    }
-
-    /// Answers one Initiate Multitransport Request that arrives after the connection is live.
-    async fn on_multitransport_request(
-        &mut self,
-        request: ironrdp::pdu::rdp::multitransport::MultitransportRequestPdu,
-    ) -> anyhow::Result<()> {
-        match self.udp.triage(&request, self.soft_sync) {
-            Some(config) if self.udp.pending_bootstrap.is_none() => {
-                self.udp.pending_bootstrap = Some(udp::PendingBootstrap::spawn(request, config));
-                return Ok(());
-            }
-            Some(_) => {
-                tracing::debug!(
-                    "a UDP bootstrap is already in progress; declining another request"
-                );
-            }
-            None => {}
-        }
-        self.send_multitransport_response(
-            request.request_id,
-            MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
-        )
-        .await
-    }
-
-    async fn send_multitransport_response(
-        &mut self,
-        request_id: u32,
-        result: MultitransportResult,
-    ) -> anyhow::Result<()> {
-        let Some(response) = result.response_pdu(request_id, self.soft_sync) else {
-            return Ok(());
-        };
-        let frame = self
-            .stage
-            .encode_multitransport_response(&response)
-            .context("Encoding the multitransport response failed")?;
-        self.write(&frame).await
-    }
-
-    /// Drops a dead UDP tunnel: the connection keeps running on TCP before Soft-Sync, or fails with
-    /// [`udp::UdpFailed`] so it is re-established on TCP after Soft-Sync moved channels to UDP.
-    async fn on_udp_loss(&mut self, reason: String) -> anyhow::Result<()> {
-        if self.closing.is_some() {
-            self.udp.transport.take();
-            self.stats.set_udp(false);
-            return Ok(());
-        }
-        let Some(transport) = self.udp.transport.take() else {
-            return if self.stage.reliable_udp_dvc_tunnel_in_use() {
-                Err(anyhow::Error::new(udp::UdpFailed(reason)))
-            } else {
-                Ok(())
-            };
-        };
-        drop(transport);
-        self.stats.set_udp(false);
-        self.udp.pending_payload = None;
-        if self.stage.reliable_udp_dvc_tunnel_in_use() {
-            // Soft-Sync moved channels to UDP: re-establish the connection on TCP.
-            return Err(anyhow::Error::new(udp::UdpFailed(reason)));
-        }
-        tracing::warn!(%reason, "UDP transport closed; falling back to TCP");
-        udp::mark_unavailable(self.udp_unavailable);
-        if let Err(error) = self.stage.disable_reliable_udp_dvc_tunnel() {
-            tracing::debug!(%error, "could not disable the UDP dynamic channel tunnel");
-        }
-        Ok(())
-    }
-
-    /// Sends already-encoded dynamic channel messages over the UDP tunnel.
-    pub(super) async fn send_udp_messages(
-        &mut self,
-        messages: Vec<SvcMessage>,
-    ) -> anyhow::Result<()> {
-        for message in messages {
-            let payload = message
-                .encode_unframed_pdu()
-                .context("Encoding a tunneled dynamic channel message failed")?;
-            self.send_udp(payload).await?;
-        }
-        Ok(())
-    }
-
-    /// Sends one higher-layer frame over the UDP tunnel.
-    pub(super) async fn send_udp(&mut self, payload: Vec<u8>) -> anyhow::Result<()> {
-        let sent = match self.udp.transport.as_ref() {
-            Some(transport) => Some(transport.send(payload).await),
-            None => None,
-        };
-        match sent {
-            Some(Ok(())) => Ok(()),
-            Some(Err(error)) => {
-                let reason = format!("sending over UDP failed: {}", error_chain(&error));
-                self.on_udp_loss(reason).await
-            }
-            None => {
-                self.on_udp_loss("the UDP tunnel is unavailable".to_owned())
-                    .await
-            }
-        }
     }
 
     /// A server with the graphics pipeline applies a Display Control layout by resetting graphics,
@@ -1052,67 +863,6 @@ impl<'a> Session<'a> {
         self.handle_outputs(outputs).await
     }
 
-    // ---- resize ------------------------------------------------------------------------------
-
-    async fn service_resize(&mut self) -> anyhow::Result<Flow> {
-        let now = Instant::now();
-        let Some(request) = self.resizer.take_due(now, self.desktop.size) else {
-            return Ok(Flow::Continue);
-        };
-        match self.stage.display_control_ready() {
-            None => tracing::debug!(
-                "dynamic resize unavailable (no Display Control channel); dropping request"
-            ),
-            Some(false) => self.retry_resize(now, request),
-            Some(true) => {
-                let prepared = match &request {
-                    Request::Single(size) => {
-                        self.stage
-                            .prepare_resize(size.width, size.height, Some(size.scale), None)
-                    }
-                    Request::Monitors(plan) => self
-                        .stage
-                        .prepare_monitor_layout(plan.display_control_layout()),
-                };
-                match prepared {
-                    Some(Ok(batch)) => {
-                        if self.stage.dvc_tunnel_for_channel(batch.channel_id())
-                            == Some(SoftSyncTunnelType::RELIABLE_UDP)
-                        {
-                            tracing::debug!(?request, "requesting a new desktop layout over UDP");
-                            self.send_udp_messages(batch.into_messages()).await?;
-                            self.resizer.sent(now, request, self.desktop.size);
-                        } else {
-                            match self.stage.encode_dvc_messages(batch.into_messages()) {
-                                Ok(bytes) => {
-                                    tracing::debug!(?request, "requesting a new desktop layout");
-                                    self.write(&bytes).await?;
-                                    self.resizer.sent(now, request, self.desktop.size);
-                                }
-                                Err(error) => {
-                                    tracing::warn!(%error, "could not encode the resize request; dropping it");
-                                }
-                            }
-                        }
-                    }
-                    Some(Err(error)) => {
-                        tracing::warn!(%error, "could not encode the resize request; dropping it");
-                    }
-                    None => self.retry_resize(now, request),
-                }
-            }
-        }
-        Ok(Flow::Continue)
-    }
-
-    fn retry_resize(&mut self, now: Instant, request: Request) {
-        if self.resizer.retry_later(now, request) {
-            tracing::debug!("Display Control not ready yet; will retry the resize");
-        } else {
-            tracing::info!("Display Control is not open; the resize waits until it opens");
-        }
-    }
-
     // ---- plumbing ----------------------------------------------------------------------------
 
     async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1158,6 +908,23 @@ impl<'a> Session<'a> {
         if woke {
             self.emit(SessionEvent::FrameReady);
         }
+    }
+}
+
+/// Whether `outputs` update the desktop.
+fn updates_graphics(outputs: &[ActiveStageOutput]) -> bool {
+    outputs
+        .iter()
+        .any(|output| matches!(output, ActiveStageOutput::GraphicsUpdate(_)))
+}
+
+/// The error for data that failed to process: [`GraphicsFailed`] when the graphics pipeline raised
+/// it, so the reconnect can start the pipeline afresh.
+fn processing_failed(error: anyhow::Error) -> anyhow::Error {
+    if fallback::raised_by_graphics_pipeline(&error) {
+        anyhow::Error::new(GraphicsFailed(format!("{error:#}")))
+    } else {
+        error
     }
 }
 

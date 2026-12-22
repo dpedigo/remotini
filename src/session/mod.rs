@@ -644,8 +644,7 @@ async fn run_session(
         desired: reconnect::Desired::offering(params.microphone.as_ref(), params.camera.as_ref()),
         ..reconnect::Carryover::default()
     };
-    let mut reconnector =
-        reconnect::Reconnector::new(params.reconnect, params.graphics_pipeline, params.udp);
+    let mut reconnector = reconnect::Reconnector::new(params.reconnect, params.graphics_pipeline);
     loop {
         let reason = match reconnector.next(Instant::now()) {
             reconnect::Next::Connect { reason } => reason,
@@ -682,13 +681,7 @@ async fn run_session(
                 queue.discard_pending();
             }
         }
-        let mut attempt_params = carry
-            .desired
-            .layout
-            .as_ref()
-            .map_or_else(|| params.clone(), |layout| layout.apply_to(params));
-        attempt_params.graphics_pipeline = reconnector.graphics_pipeline();
-        attempt_params.udp = reconnector.udp() && !carry.udp_unavailable;
+        let attempt_params = carry.next_params(params, reconnector.graphics_pipeline());
         let connected =
             match connect::connect(&attempt_params, channels, &mut commands, events, &mut carry)
                 .await

@@ -99,6 +99,69 @@ pub(super) struct Connected {
     pub udp: UdpState,
 }
 
+#[cfg(test)]
+impl Connected {
+    /// The I/O channel of [`Self::for_tests`].
+    pub(super) const TEST_IO_CHANNEL: u16 = 1003;
+    /// The static channel `drdynvc` has in [`Self::for_tests`].
+    pub(super) const TEST_DRDYNVC_CHANNEL: u16 = 1004;
+
+    /// A connection over `stream` as the handshake would leave it, with only the dynamic channels
+    /// of `drdynvc`.
+    pub(super) fn for_tests(stream: Stream, drdynvc: DrdynvcClient, udp: UdpState) -> Self {
+        use ironrdp::connector::connection_activation::ConnectionActivationFactory;
+        use ironrdp::pdu::rdp::capability_sets::InputFlags;
+
+        const USER_CHANNEL: u16 = 1002;
+        let params = ConnectParams::for_tests();
+        let config = build_config(&params, None, false, false);
+        let (drdynvc, capture) = Links::register(drdynvc, None, None);
+        let mut static_channels = ironrdp::svc::StaticChannelSet::new();
+        static_channels.insert(drdynvc);
+        static_channels.attach_channel_id(
+            std::any::TypeId::of::<DrdynvcClient>(),
+            Self::TEST_DRDYNVC_CHANNEL,
+        );
+        Self {
+            framed: TokioFramed::new(stream),
+            result: ConnectionResult {
+                selected_protocol: ironrdp::pdu::nego::SecurityProtocol::HYBRID,
+                kerberos_authenticated: false,
+                io_channel_id: Self::TEST_IO_CHANNEL,
+                user_channel_id: USER_CHANNEL,
+                message_channel_id: None,
+                share_id: 1,
+                static_channels,
+                desktop_size: config.desktop_size,
+                input_flags: InputFlags::FASTPATH_INPUT_2,
+                enable_server_pointer: true,
+                pointer_software_rendering: false,
+                refresh_rect_support: true,
+                suppress_output_support: true,
+                window_support_level: None,
+                rail_support_level: None,
+                drawing_orders_color_depth: None,
+                monitor_layout: None,
+                network_characteristics: None,
+                activation_factory: ConnectionActivationFactory::new(
+                    config,
+                    Self::TEST_IO_CHANNEL,
+                    USER_CHANNEL,
+                ),
+                compression_type: None,
+                server_rdp_version: ironrdp::pdu::gcc::RdpVersion::V10_12,
+            },
+            scale_factor: params.scale_factor,
+            plan: None,
+            pipeline: None,
+            local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            prevent_lock: false,
+            capture,
+            udp,
+        }
+    }
+}
+
 pub(super) enum Outcome {
     Connected(Box<Connected>),
     /// The session ended before connecting, by the user's choice: a disconnect (everything was
