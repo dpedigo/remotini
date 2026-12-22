@@ -89,6 +89,10 @@ In full screen, rest the pointer at the top centre of the screen to show the win
 
 The remote computer is told the keyboard layout active when the session connects. Windows uses it on its login screen and adds it to a new session; a session that was already running keeps its layouts. Switching layouts during the session doesn't reach it. A layout Windows has no equivalent for (Colemak-DH or Neo, for example) leaves the choice to the remote computer. Some layouts, such as Colemak, exist only in Windows 11.
 
+### Time zone
+
+The remote computer is told this computer's time zone each time the session connects. Windows uses it for the session only if the **Allow time zone redirection** policy is on there (Computer Configuration > Administrative Templates > Windows Components > Remote Desktop Services > Remote Desktop Session Host > Device and Resource Redirection); it is off by default. A time zone changed during the session reaches it at the next connection.
+
 ### Connection settings
 
 - **Sign in with** (General): Password, Remote login screen, or Microsoft Entra ID. Entra ID is for computers joined to Microsoft Entra ID that allow Entra sign-in for Remote Desktop. The host must be the computer's name, not its IP address, and the username (`user@domain`), if given, picks the account. When connecting, Remotini opens the sign-in page in the browser. When the browser asks whether to open the link with Remotini, allow it. Remotini registers itself for these links (`remotini-entra.desktop` in `~/.local/share/applications`). If the browser doesn't offer Remotini, copy the `ms-appx-web://…` address from the browser's developer tools (Network) into Remotini's dialog. The sign-in lasts for the session, reconnects included. With **Stay signed in**, a saved connection keeps it in the system keyring, and later connections skip the browser until Microsoft asks for a new sign-in.

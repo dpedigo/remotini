@@ -1,5 +1,5 @@
 //! The connector configuration: what this client announces (name, visual effects, link type,
-//! monitors, codecs).
+//! monitors, codecs, time zone).
 
 use ironrdp::connector::{AudioPlaybackMode, BitmapConfig, Credentials, DesktopSize};
 use ironrdp::pdu::gcc::{
@@ -9,9 +9,10 @@ use ironrdp::pdu::gcc::{
 use ironrdp::pdu::rdp::capability_sets::{
     MajorPlatformType, RailSupportLevel, client_codecs_capabilities,
 };
-use ironrdp::pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
+use ironrdp::pdu::rdp::client_info::{CompressionType, PerformanceFlags};
 
 use super::keyboard::Keyboard;
+use super::timezone::TimeZone;
 use crate::session::layout::{self, MonitorPlan};
 use crate::session::{Authentication, ConnectParams, Effects, VisualEffects};
 
@@ -158,6 +159,7 @@ pub(super) fn build_config(
         )
     });
     let keyboard = Keyboard::for_layout_name(params.keyboard_layout.as_deref());
+    let time_zone = TimeZone::local();
     let bitmap = client_codecs_capabilities(&[])
         .ok()
         .map(|codecs| BitmapConfig {
@@ -223,8 +225,8 @@ pub(super) fn build_config(
         relative_mouse_input: false,
         hardware_id: None,
         license_cache: None,
-        timezone_info: TimezoneInfo::default(),
-        dynamic_time_zone: None,
+        timezone_info: time_zone.info,
+        dynamic_time_zone: time_zone.dynamic,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,

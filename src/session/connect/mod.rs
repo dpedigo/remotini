@@ -6,6 +6,7 @@
 mod config;
 mod errors;
 mod keyboard;
+mod timezone;
 mod trust;
 
 use std::io;

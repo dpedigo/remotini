@@ -61,6 +61,7 @@ Low CPU and latency are a feature. Changes on the frame path keep to these rules
 | Microphone, camera | `session/devices/`: `microphone.rs`, `camera.rs`, `camera/properties.rs` (camera settings), `links.rs` (one connection's channels); `capture/` (`controls.rs`: camera controls); UI in `ui/remote/capture.rs`, `ui/devices.rs` |
 | Keyboard, mouse, shortcuts | `ui/remote/input.rs`, `keymap.rs` (evdev → RDP scancodes) |
 | Keyboard layout named to the server | `session/connect/keyboard/`: `rules.rs` (XKB rules), `layouts.rs` (XKB to Windows layout table); `ui/keyboard.rs` (the active layout from GDK) |
+| Time zone named to the server | `session/connect/timezone/`: `mod.rs` (rules from libc's UTC offsets), `zones.rs` (Windows to IANA names) |
 | Session window chrome | `ui/remote/window.rs`, `header.rs`, `reconnect.rs` (overlay), `dialogs.rs` |
 | Connect window | `ui/connect/`: `list.rs`, `form.rs`, `folders.rs` (shared folders), `signin.rs` (password prompt, keyring), `import_export.rs` |
 | Keyring | `profiles/secrets.rs` (`oo7`) |
